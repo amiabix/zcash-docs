@@ -1,0 +1,88 @@
+---
+title: Privacy model
+description: Who can see what - the chain, a key holder, a server, and a network observer.
+---
+
+Alice's payment has reached Bob. Along the way it was seen by miners, nodes, a lightwalletd server, Bob's wallet, and whatever networks the two phones were connected to. So what did each of them actually learn?
+
+Zcash gives strong cryptographic privacy inside a shielded pool. Around that core, pool crossings, servers, network connections and your app's own behavior can still leak. So the useful question isn't "is this private?" but "private from whom?" In this chapter we'll sort what the earlier chapters said about visibility by who's looking: anyone reading the chain, someone holding a viewing key, the server your wallet talks to, and anyone watching the network in between.
+
+<Observers />
+
+## Anyone reading the chain
+
+Let's start with the widest audience. Can a stranger reading the chain tell that Bob received 1 ZEC?
+
+They can count Alice's two Ironwood Actions, read `valueBalanceIronwood` of +0.0001 and so the fee, and see her expiry height and which bundles she used. They can see the block it was mined in, with that block's height and a timestamp set by the miner. None of that tells them which output went to Bob, what it was worth, or that 1.9999 ZEC went back to Alice. A payment from Sapling to Sapling hides the same things. Inside either pool, an ordinary payment hides who paid whom and how much, but never its structure.
+
+Things change once a payment crosses a pool boundary. A transparent-to-transparent payment shows every address and amount, as in Bitcoin. Shielding shows the transparent inputs and amounts, plus the shielded pool's net value balance. Unshielding shows the transparent outputs and amounts, plus the net value balance it drew from. And a shielded payment across pools shows each pool's net value balance. As we saw in [Value pools](/docs/learn/value-pools#the-turnstile), that net figure is a sum, not an itemized list, but for a simple shield or unshield it's close to the amount moved.
+
+### Inference beyond the fields
+
+Hidden fields don't stop every inference. If someone shields 12.3456 ZEC from one transparent address and an hour later unshields 12.3456 ZEC to another, the two are very likely linked. That's a correlation, not proof, but it's often enough.
+
+Reuse links things too. A transparent address used twice ties both transactions to the same address or script, though who controls it can stay unknown until it touches an exchange account. And if two merchants were given the same shielded address string, they can compare notes and see they were dealing with the same address. Moving Orchard funds to Ironwood in one transaction publishes the amount moved. That's why the draft migration guidance, ZIP 318, splits funds into standard denominations and schedules the transfers over time.
+
+## A holder of a viewing key
+
+Viewing keys are for disclosure, and they disclose a lot. Treat one like read access to a bank statement.
+
+An incoming viewing key reveals every payment received at its scope's addresses, past and future, memos included. An external IVK doesn't reveal internal change. A full viewing key also reveals when notes are spent, and the outgoing payments the account kept recoverable.
+
+Suppose Alice gives an auditor her external IVK. The auditor sees the payments people sent to her, but not her payment to Bob, and not her change. If she gives the auditor her full viewing key instead, it also sees when her notes are spent, and her payment to Bob too if her wallet kept that output recoverable.
+
+<Callout type="warn" title="Viewing keys can't be revoked">
+  A key handed out today still decrypts next year's payments to the same account. To disclose less, share the details of one transaction, or keep the activity you need to disclose in a separate account.
+</Callout>
+
+## The server
+
+The lightwalletd operator never gets your keys, can't see your shielded balance, and can't steal funds. But as we saw in the last chapter, it sees the contents of every request. It sees your sync start height each time you sync, which narrows down when the wallet was last online. It sees which full transactions you fetch, so fetching one to read a memo points straight at a transaction you care about. And it sees your IP address and the timing of your requests, unless you route around it. It can't read your notes, but it can mislead you by withholding blocks.
+
+## A network observer
+
+Someone watching the connection, such as an internet provider or the operator of a Wi-Fi network, sees less than the server. With TLS they can't read the requests. They still see which server you talk to, when, and how much data moves, and bursts of traffic can reveal that you sent or received, and when.
+
+## What you can do about it
+
+Each mitigation hides something different from someone different. Routing through Tor or a trusted proxy hides your IP address from the server, and hides which server you use from a network observer. The observer still sees that you're using Tor or the proxy. A VPN moves what the network observer sees to the VPN; it doesn't hide your requests from the server.
+
+Running your own lightwalletd means you are the server. Fetching transactions you don't care about as well as the ones you do, such as every transaction in a block, hides which one you were after among those fetched. Fetching only the ones you care about, even in batches, still hands the server each ID you want.
+
+Private information retrieval, or PIR, hides which record you asked for, but not that you asked or when. [zcash.js](/docs/tools) offers opt-in PIR for two kinds of query: checking a transaction's status, and completing Ironwood notes during sync, which zcash.js calls enhancement. Enhancement needs a native or WASI engine and has to be enabled each time the wallet opens. Status PIR doesn't protect a memo fetch.
+
+For your own app, that comes down to a few habits:
+
+- Default to shielded, and pay Orchard receivers whenever the recipient has one.
+- Warn users before anything becomes public, and avoid shield-then-unshield with matching amounts.
+- Never reuse a transparent address.
+- Keep keys on the device, or on infrastructure the user controls.
+- Tell users that fetching full transactions reduces privacy, as ZIP 307 requires, and offer Tor, a custom server, or PIR.
+- Disclose with the smallest key that does the job.
+
+## Alice's payment, one last time
+
+Let's finish where we started, as the developer of Alice's wallet.
+
+Bob's unified address has an Orchard receiver, so the payment goes to Ironwood. If Bob had given Alice a plain transparent address instead, her wallet should warn her that his address and the amount will be public, and check whether its spending policy allows that payment at all.
+
+The amount and the change are both hidden. The chain shows only the 0.0001 ZEC fee as Ironwood's net value balance.
+
+The memo is encrypted to Bob. If Bob's wallet fetches the full transaction from a server to read it, that server learns Bob cares about this transaction, unless his wallet uses Ironwood enhancement over PIR, fetches other transactions too, or runs its own server.
+
+And the server learns when Alice's wallet syncs and broadcasts, while Alice's internet provider sees traffic to that server at that time. Tor would hide Alice's IP from the server, and hide which server she uses from her provider, but her provider would still see her using Tor.
+
+## Summary
+
+Privacy in Zcash depends on who's looking. Someone reading the chain sees a shielded payment's structure and one net figure per pool, which inside one pool is just the fee. A viewing key holder sees what that key covers, for as long as they hold it. The server sees your requests, and a network observer sees your traffic. Most leaks come from crossing pools, reusing addresses, and your wallet's requests, and each has a fix you can build in.
+
+That completes the model of how a payment works today. One question is left: why the rules are what they are, and how they change. Next: [Network upgrades](/docs/learn/network-upgrades).
+
+<Accordions>
+<Accordion title="Sources">
+- Server trust model, request privacy and the memo-fetch disclosure: [ZIP 307](https://zips.z.cash/zip-0307) (Draft).
+- Migration denominations: [ZIP 318](https://zips.z.cash/zip-0318) (Draft).
+- Viewing key capabilities and scopes: the [Zcash Protocol Specification](https://zips.z.cash/protocol/protocol.pdf) and [ZIP 316](https://zips.z.cash/zip-0316).
+- zcash.js PIR: `zcashjs/docs/api/private-retrieval.md`.
+</Accordion>
+</Accordions>

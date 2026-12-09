@@ -1,0 +1,174 @@
+---
+title: Reading the chain
+description: Stream compact blocks from lightwalletd, ask a full node about a transaction, and watch it until it confirms, all without a wallet.
+---
+
+Plenty of apps never hold a key. A shop might only need to know when a customer's transaction confirms. An explorer might only need to stream blocks into its own database. For jobs like these you don't need a wallet at all, and zcash.js's two stateless clients cover them.
+
+In this chapter we'll do two things. We'll stream a few blocks from the same lightwalletd we used in the last chapter, and then we'll ask a full node about a transaction and watch it until it's safely confirmed.
+
+## Streaming blocks
+
+A lightwalletd serves *compact blocks*: blocks with everything a light wallet doesn't need stripped out. [Nodes and light clients](/docs/learn/nodes-and-light-clients) explains why. Listing 1 reads the last three of them.
+
+```ts title="Listing 1: stream.ts"
+import { createLightClient } from '@zcashlabs/zcash.js';
+
+async function main() {
+  const light = await createLightClient('https://testnet.zec.rocks:443', { network: 'testnet' });
+  const tip = await light.getTip();
+  const blocks = light.streamCompactBlocks({ fromHeight: tip.height - 2, toHeight: tip.height });
+  for await (const block of blocks) {
+    console.log(block.point);
+  }
+}
+
+main().catch(console.error);
+```
+
+When we ran it, it printed:
+
+```text
+{
+  height: 4717763,
+  hash: '00022b6fbf8595b340d477c7aee146d7bcda3b04f222f1ad2ffdf37e0d58c31b'
+}
+{
+  height: 4717764,
+  hash: '000762ea0d5b541809b8a63d29931828d9c6a0edf594959cd1eb049d77dec61e'
+}
+{
+  height: 4717765,
+  hash: '00004f031b76d09004b35876d012b54e5b1bfb2970c4f46b2c13b3775b7a9abb'
+}
+```
+
+Both ends of the range are included, which is why asking from `tip.height - 2` to `tip.height` gives three blocks. The stream is an async iterator, so we read it with `for await`. To stop early, break out of the loop or pass an `AbortSignal`; either one closes the stream. Read each stream from one place only, never from two loops at once.
+
+One thing streaming doesn't do is look for anyone's money. It hands us blocks and nothing more. Finding a wallet's notes in those blocks is the wallet's job, and we'll get to it in [Syncing and balances](/docs/tools/zcashjs/sync).
+
+## Asking a full node
+
+The light client is built for wallets. For questions about a particular transaction, like "has it been mined yet?", the public client is the better fit. It talks JSON-RPC to a full node such as Zakura.
+
+That needs two things this chapter can't hand you: a full node's RPC URL, and the ID of a transaction that node has seen. There's no public testnet node in our sources, so the dependable way to get both is a chain of your own. Start one with [Thus Spoke Zakura](/docs/tools/thus-spoke-zakura), read its Zakura RPC address from `ths endpoints --json`, and pay any address from its faucet to get a transaction ID. Then `connectRegtest` from the "Going further" section of [Getting started](/docs/tools/zcashjs/getting-started) gives you a public client for that chain. If you run a testnet node yourself, `createPublicClient(rpcUrl, { network: 'testnet' })` does the same for testnet.
+
+Listing 2 takes that client and reads a transaction and its status.
+
+```ts title="Listing 2: transaction.ts"
+import { txId } from '@zcashlabs/zcash.js';
+import type { PublicClient } from '@zcashlabs/zcash.js';
+
+export async function inspect(client: PublicClient, displayTxid: string) {
+  const id = txId(displayTxid);
+  const transaction = await client.getTransaction({ txid: id });
+  const status = await client.getTransactionStatus({ txid: id });
+  console.log(status.state);
+  return { transaction, status };
+}
+```
+
+On a local chain the call is `inspect((await connectRegtest(rpcUrl)).client, txid)`.
+
+Like the light client, the public client makes no request until the first call, and that first call checks the node's genesis block against the network we asked for.
+
+The status is one of five states: `notSeen`, `mempool`, `mined`, `offMainChain` or `unknown`. Two of them deserve care. `notSeen` means this one server hasn't found the transaction; it doesn't prove nobody has it. And `mined` can change. If the chain reorganizes, a transaction can move to another block or drop out of the chain for a while, so the first `mined` you see isn't final.
+
+That's also why every answer carries a `sourceId` and an `observedAt` time. An answer is what one server said at one moment. Think of it as evidence, not as a verdict about the chain.
+
+## Watching until it confirms
+
+Usually we don't want one status; we want to know when the transaction has enough confirmations to trust. Listing 3 watches it.
+
+```ts title="Listing 3: watch.ts"
+import { txId } from '@zcashlabs/zcash.js';
+import type { PublicClient } from '@zcashlabs/zcash.js';
+
+export async function watch(client: PublicClient, displayTxid: string, signal: AbortSignal) {
+  for await (const state of client.watchTransaction({ txid: txId(displayTxid), signal })) {
+    console.log(state.state, state.inclusion?.confirmations ?? 0);
+    if (state.state === 'mined' && (state.inclusion?.confirmations ?? 0) >= 3) break;
+  }
+}
+```
+
+`watchTransaction` yields a new observation each time something changes, and we stop once the transaction is mined with three confirmations. Keep reading a watch for as long as you hold it. It buffers 16 updates by default, and a full buffer makes the watch fail rather than silently drop a change.
+
+If all you want is to wait, `client.waitForTransaction({ txid, confirmations: 3, timeoutMs: 120_000 })` does the loop for you.
+
+<Accordions>
+<Accordion title="Going further: nodes that need credentials">
+
+zcash.js refuses credentials written into the URL. Instead, pass a function that returns headers. It runs on every attempt, so it can fetch a fresh token each time.
+
+```ts title="public-auth.ts"
+import { createPublicClient } from '@zcashlabs/zcash.js';
+
+export async function authenticatedClient(
+  rpcUrl: string,
+  readAuthorization: () => Promise<string>,
+) {
+  return createPublicClient(rpcUrl, {
+    network: 'testnet',
+    transportOptions: {
+      headers: async () => ({ authorization: await readAuthorization() }),
+    },
+  });
+}
+```
+
+Never ship node credentials inside a browser bundle.
+
+</Accordion>
+<Accordion title="Going further: the other reads">
+
+On the public client, `getBlock` and `getBlockHeader` take exactly one of `{ height }` or `{ hash }`, and `getUtxos({ addresses })` reads transparent outputs. `getTreeState` and `getSubtreeRoots` work only if the node supports them. The defaults are a 30-second deadline for each HTTP attempt, two attempts for a read 500 ms apart, a 4 MiB response cap and the label `public-rpc`; `transportOptions` overrides them.
+
+The light client also has `getServerInfo`, `getTransaction`, `getTreeState`, `getSubtreeRoots`, `getAddressUtxos`, `getAddressBalance`, `streamAddressTransactions`, `streamMempool` and `broadcastTransaction`. `getAddressBalance` is the balance of a transparent address. It isn't a shielded wallet balance.
+
+For a stream, `timeoutMs` limits each wait for the next message rather than the whole stream, so a long range finishes as long as blocks keep arriving. In rc.2 only, a range of more than 1,024 blocks is refused with `INVALID_ARGUMENT` and the detail `RANGE_TOO_LARGE` before any request is made; read longer spans in several calls.
+
+Be careful with empty answers. Some backends reply to a failure with an empty result, and zcash.js can't tell that apart from a genuinely empty one. Check how your provider behaves before you treat an empty list as complete.
+
+</Accordion>
+<Accordion title="Going further: how the light client connects">
+
+On first use the light client checks the server's chain name, its Sapling activation height, the consensus branch ID at the server's height, and the genesis hash, all against your network. If any of them disagree, it fails with a fixed message that never includes the server's values or your credentials.
+
+How it connects depends on where it runs. In Node it uses native gRPC through `@grpc/grpc-js`. In a browser it uses gRPC-Web, and the server must allow your page's origin through CORS. On React Native in rc.1 it also uses gRPC-Web, through a `transportOptions.fetch` that you supply, and block streams need a `fetch` that can stream. In rc.2 only, React Native talks native gRPC from inside its native library instead. Passing `transportOptions.fetch` picks gRPC-Web on any platform, Node included.
+
+</Accordion>
+<Accordion title="Going further: sending raw bytes, and cancelling">
+
+Both clients have `broadcastTransaction({ bytes })` for transaction bytes you already have. The result is `acknowledged`, `rejected` or `unknown`. Acknowledged doesn't mean confirmed. And if the call times out after the bytes went out, the result is `unknown`, because the node may well have the transaction. This call keeps no record of what it sent. For payments your wallet built, use the wallet's own send flow, which keeps the exact bytes and every attempt; see [When things go wrong](/docs/tools/zcashjs/operations-and-errors).
+
+Most calls take an optional `signal`. If you abort it before the call finishes, the call rejects with `ABORTED`.
+
+```ts title="cancel-read.ts"
+import type { PublicClient } from '@zcashlabs/zcash.js';
+
+export async function cancellableTip(client: PublicClient) {
+  const controller = new AbortController();
+  const request = client.getTip({ signal: controller.signal });
+  controller.abort();
+  return request; // rejects with ABORTED if cancellation wins
+}
+```
+
+</Accordion>
+</Accordions>
+
+## Summary
+
+The light client streams compact blocks, and the public client answers questions about transactions and blocks. Neither holds keys, and every answer is one server's view at one moment, which can change when the chain does. Each query also tells the server something about you, such as which transaction you care about; [Shipping a wallet](/docs/tools/zcashjs/shipping#what-servers-learn) lists what.
+
+Next: [A wallet and an account](/docs/tools/zcashjs/open-wallet) starts the program we'll grow for the rest of the book.
+
+<Accordions>
+<Accordion title="Sources">
+- Listing 1 output: run against `testnet.zec.rocks` on Node 24.22.1 with `1.0.0-rc.1`, December 2026.
+- Public client, statuses, watches and defaults: zcash.js `docs/api/public-client.md`.
+- Light client, handshake, transports and streams: `docs/api/light-client.md`.
+- rc.2 range limit: repository `CHANGELOG.md`.
+</Accordion>
+</Accordions>

@@ -1,0 +1,6 @@
+{
+  "title": "Tools",
+  "description": "Thus Spoke Zakura and zcash.js",
+  "root": true,
+  "pages": ["index", "---Thus Spoke Zakura---", "...thus-spoke-zakura", "---zcash.js---", "...zcashjs"]
+}

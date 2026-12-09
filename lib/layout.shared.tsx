@@ -1,12 +1,24 @@
 import type { BaseLayoutProps } from 'fumadocs-ui/layouts/shared';
-import { appName, gitConfig } from './shared';
+import Image from 'next/image';
 
 export function baseOptions(): BaseLayoutProps {
   return {
     nav: {
-      // JSX supported
-      title: appName,
+      title: (
+        <>
+          <Image
+            src="/brand/wordmark.png"
+            alt="Zypherpunk"
+            width={112}
+            height={21}
+            className="dark:invert"
+            priority
+          />
+          <span className="zp-mark bg-zp-yellow text-[0.65rem] font-semibold uppercase tracking-widest">
+            Docs
+          </span>
+        </>
+      ),
     },
-    githubUrl: `https://github.com/${gitConfig.user}/${gitConfig.repo}`,
   };
 }

@@ -1,0 +1,26 @@
+---
+title: Choose your path
+description: What you are building decides which parts of the Zcash stack you run, and which chapters to read first.
+---
+
+The [Learn](/docs/learn) section explained how Zcash works. This section is about making something work. Each chapter takes one task from start to finish, beginning on a private chain on your own machine, and links back to Learn whenever a concept matters.
+
+Most projects only touch part of the Zcash stack, so the first question is which part you need. The picture shows the four pieces and which kinds of project use them.
+
+<BuildPaths />
+
+The zcash.js wallet client holds keys and notes, scans blocks on your side, and builds and signs transactions. lightwalletd serves compact blocks to wallets and forwards their transactions to a node. Zakura's JSON-RPC answers questions about the chain, such as its tip, blocks, raw transactions and mempool, but it has no wallet methods. And a Zakura node of your own validates every block, so you don't have to trust anyone else's view of the chain.
+
+One distinction decides most paths. A node can tell you a transaction exists and how deeply it's buried, but it can't tell you who an Ironwood payment went to or what its memo says. Only a wallet holding the right viewing key can. So if you need to recognise someone's shielded payment, you need a wallet, even if you also run a node.
+
+## Where to start
+
+If you need to recognise shielded payments, start with [Set up a local chain](/docs/build/local-chain), which gets a private Regtest chain running in a few minutes, and then [Your first shielded payment](/docs/build/first-payment), where Alice pays Bob 1 ZEC with zcash.js on that chain. A consumer wallet can go straight from there to [Go to production](/docs/build/production).
+
+Shops and exchanges share that first payment, then build different records around it. Shops read [Accept payments](/docs/build/accept-payments) and then [When shop payments go wrong](/docs/build/shop-failures). Exchanges and custodians read [Exchange integration](/docs/build/exchange-integration) and then [When deposits and withdrawals go wrong](/docs/build/exchange-failures). In each pair, the first chapter builds a simple version that works, and the second hardens it against crashes and reorganizations. Then [Run a node](/docs/build/run-a-node) stands up the Zakura and lightwalletd you'll trust in production.
+
+If you only need blocks and transaction IDs, for a backend, an explorer or an indexer, go straight to [Run a node](/docs/build/run-a-node) and the [Reference](/docs/reference). An explorer or indexer wants a node that keeps full history.
+
+If a term is new, the Learn pages define it: [value pools](/docs/learn/value-pools), [keys and addresses](/docs/learn/keys-and-addresses), [transactions](/docs/learn/transactions), [network upgrades](/docs/learn/network-upgrades), [nodes and light clients](/docs/learn/nodes-and-light-clients) and the [privacy model](/docs/learn/privacy-model).
+
+Next: [Set up a local chain](/docs/build/local-chain).

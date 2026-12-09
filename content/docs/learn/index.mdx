@@ -1,0 +1,66 @@
+---
+title: How Zcash works
+description: The mental model you need before writing any Zcash code.
+---
+
+Zcash is a blockchain where value can move in two very different ways. Some of it moves in the open, the way Bitcoin does: inputs, outputs, addresses and amounts are all public. The rest moves shielded. For a shielded transfer, the chain stores encrypted data and a proof that the rules were followed. It doesn't store the sender, the recipient, or the individual amounts.
+
+Almost everything that makes Zcash development different follows from that split. A wallet can't ask the chain for its balance, because the chain doesn't know it. A server can't list a user's payments unless it's given a key. This section teaches the model behind all of that. Read it like a book: each chapter picks up where the last one stopped.
+
+## One payment, all the way through
+
+Rules are easier to hold onto with a concrete case, so we'll follow one payment from start to finish.
+
+Alice has a single shielded note worth 3 ZEC. She pays Bob 1 ZEC. Her wallet sends 1.9999 ZEC of change back to herself, and pays a fee of 0.0001 ZEC.
+
+Underneath, Alice's wallet has to prove her note exists without saying which one it is, make sure she can't spend it twice, and encrypt Bob's share so only he can find it. Bob's wallet has to find that payment among thousands it can't read. Each chapter explains one of those steps. By the end you'll know what a stranger reading the chain learns: two Ironwood Actions, some data nobody can link to Alice or Bob, and a public net value of 0.0001 ZEC leaving the pool, which is the fee.
+
+## The road ahead
+
+<PoolMap />
+
+We start with where ZEC lives, then look inside a shielded pool and at the keys that unlock it. With those pieces in place, we assemble Alice's payment as a real transaction, send it to Bob, and ask who learned what. The last chapter explains how Zcash changes its own rules, and why the pools look the way they do today.
+
+<Cards>
+  <Card title="1. Value pools" href="/docs/learn/value-pools">
+    Where ZEC lives, and what moving between pools reveals.
+  </Card>
+  <Card title="2. Notes and commitments" href="/docs/learn/notes-and-commitments">
+    How a shielded pool records value it can't show.
+  </Card>
+  <Card title="3. Nullifiers" href="/docs/learn/nullifiers">
+    How a pool knows a note is spent without knowing which note.
+  </Card>
+  <Card title="4. Keys and addresses" href="/docs/learn/keys-and-addresses">
+    From a seed phrase to spending keys, viewing keys and unified addresses.
+  </Card>
+  <Card title="5. Transactions" href="/docs/learn/transactions">
+    Alice's payment as a v6 transaction, with its fee, memo and expiry.
+  </Card>
+  <Card title="6. Nodes and light clients" href="/docs/learn/nodes-and-light-clients">
+    The software that carries the payment, and how Bob's wallet finds it.
+  </Card>
+  <Card title="7. Privacy model" href="/docs/learn/privacy-model">
+    Who can see what: the chain, a key holder, a server, a network observer.
+  </Card>
+  <Card title="8. Network upgrades" href="/docs/learn/network-upgrades">
+    How the rules change, and how the pools got here.
+  </Card>
+</Cards>
+
+## Rules, guidance and SDKs
+
+Statements about Zcash come in three strengths. Consensus rules are enforced by every node. Wallet guidance says what wallets should do but nodes can't check, and some of it is still in draft. SDK behavior is what one library does today, which [Tools](/docs/tools) covers. These chapters say which kind a rule is when it matters.
+
+<Callout type="warn" title="Much of the older Zcash material is out of date">
+  Older docs are written around the `zcashd` node and its built-in wallet, Sprout addresses and v4 transactions. `zcashd` doesn't implement the consensus rules of NU6.3, and its wallet doesn't support the Ironwood pool. Since NU7, v4 transactions are invalid. Check which pools and which node a guide assumes before you follow it.
+</Callout>
+
+Alice opens her wallet and sees 3 ZEC. Where, exactly, is that money? Let's find out in [Value pools](/docs/learn/value-pools).
+
+<Accordions>
+<Accordion title="Sources">
+- The protocol is defined by the [Zcash Protocol Specification](https://zips.z.cash/protocol/protocol.pdf) and the [ZIPs](https://zips.z.cash/). [ZIPs by topic](/docs/reference/zips) lists the ones these chapters rely on, with their status.
+- `zcashd` and NU6.3: [ZIP 258](https://zips.z.cash/zip-0258). v4 retirement: [ZIP 2003](https://zips.z.cash/zip-2003).
+</Accordion>
+</Accordions>

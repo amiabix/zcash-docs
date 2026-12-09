@@ -1,0 +1,166 @@
+---
+title: Retries and failures
+description: What to do when a response is lost and you don't know whether Alice paid, how idempotency keys make retrying safe, and what each error means.
+---
+
+Here's a situation every payment app meets sooner or later. Your code asks THS to make Alice pay Bob, and the request times out. Did the payment happen? Maybe the server never got the request. Maybe it got it, paid Bob, and only the answer was lost. If you just send the request again, you might pay Bob twice. If you don't, you might not pay him at all.
+
+THS's answer is the idempotency key we've been passing all along. In this chapter we'll see exactly what the server does with a key, how to find out what happened after a lost response, and how to carry on safely. At the end, we'll look at the errors THS can return and what each one asks of you.
+
+## A name for a payment
+
+An idempotency key is a string you choose, from 8 to 128 visible ASCII characters, that names one payment you intend to make. `POST /api/v1/send`, `POST /api/v1/faucet` and `POST /api/v1/faucet/address` all require one.
+
+Think of it like the reference number on a bank transfer form. If you hand the same form in twice, the bank sees the reference number and knows it's the same transfer. A form with a new number is a new transfer, however similar it looks. In the same way, a new key always means a new payment. The key makes retrying safe; it isn't a promise that a payment happens exactly once no matter what your code does.
+
+## What the server does with a key
+
+When a request arrives, the server checks it in three stages before it looks at the key. First it decodes the body. If the body isn't valid JSON, has a wrong field type, is too large, or arrives without `Content-Type: application/json`, the answer is 400, 413 or 415. Next it checks that startup has finished. If not, the answer is HTTP 503, before the server has looked at the payment details at all. Only then does it validate the contents: the accounts, pool, amount, memo and key. A request that fails there gets HTTP 400. In every one of these cases, nothing is recorded.
+
+That order has a surprising consequence. A well-formed faucet request for zero ZEC, sent while the instance is starting, gets 503, not 400:
+
+```json
+{"account_id": 2, "pool": "ironwood", "amount_zatoshi": 0, "idempotency_key": "fund-bob-zero"}
+```
+
+The server could decode it, so it reached the startup check and stopped there. Only once startup has finished would the same request get 400 for its zero amount. So a 503 during startup tells you nothing about whether your request is valid. Wait for startup, then retry with the same key.
+
+If the request is valid and the key is new, the server records the intent as `preparing` and returns it with HTTP 202 and a `Location` header, as we saw when Alice paid Bob.
+
+If the key has been seen before, the server compares the request with the one it recorded. Same payment, still pending: it returns the stored record with HTTP 202. Same payment, already finished: it returns the stored record with HTTP 200. And if the key was recorded for a different payment, with a different amount, recipient, pool, memo or source, it refuses with HTTP 409.
+
+Notice that 200 doesn't mean success. It means "this payment is finished", and finished can be `confirmed` or `failed`. Always read `status`.
+
+Notice also that replaying a request never has to push the payment along. Background work does that. It keeps going if your client disconnects, and it picks saved payments up again after a server restart. Reading a payment's status never starts any payment work either.
+
+## The key, not the txid
+
+A payment's statuses tell you where it is. `preparing`, `prepared` and `broadcast` are pending. `confirmed` and `failed` are terminal. There's one more, `unconfirmed`, which appears after a deliberate reorg or rollback removed the payment's block; replaying such a payment returns the same record with HTTP 202.
+
+Two of these words promise less than they seem to. `broadcast` means the last step the server recorded was handing the transaction to lightwalletd; by the time you read it, the transaction may already be mined. And `confirmed` means that when the server last checked, Zakura reported the transaction in a block, and the server stored that block's hash. It's a record of that check, not a live proof.
+
+A payment's transaction ID can also change. If the server proves that a prepared transaction expired without being mined, it resets the payment to `preparing` with an empty `txid` and builds a new transaction under the same key. An ordinary NU7 payment expires 120 blocks after the height it was built to be included at.
+
+So store the key with your payment. Before you act on a transaction ID you saw earlier, read the keyed record again: after a timeout, after a long gap, and certainly before deciding a transaction was dropped.
+
+## After a lost response, read first
+
+Back to our timed-out request. The rule is simple: read before you write anything. What you read depends on what you still hold.
+
+<ThsRetryDecision />
+
+If you have the `Location` header from the first response, `GET` that path on the dashboard URL. If you have the key of a send or an account faucet payment, read `GET /api/v1/activity?idempotency_key=<key>`, which returns a one-item array, or `[]`:
+
+```bash
+curl -fsS "$THS_API_URL/api/v1/activity?idempotency_key=alice-pays-bob-1"
+```
+
+If you have the key of a faucet payment to an address, read `GET /api/v1/faucet/address?idempotency_key=<key>`, which returns the record, or 404. Use this route for every faucet payment to an address. A payment to an outside address isn't in the activity lookup, although one to a development account's address shows up in both.
+
+If you only have a transaction ID, ask Zakura with `ths rpc getrawtransaction <txid> 1` or `ths tx <txid>`. And if you have neither a key nor a transaction ID, stop. Find the key wherever your code stored it, in your database, the dashboard's Payments list, or the CLI's printed output, before you submit anything. Without it, there's no way to tell a new payment from a repeat.
+
+These reads are local, and they keep working while the instance's other services are down. If the record is pending, read it again later; background work is moving it along. If it's terminal, you're done.
+
+<Callout type="warn" title="An empty result is not proof">
+  If no matching record appears, you can't conclude that nothing was broadcast. Check that you're asking the same instance, and the right lookup for the kind of payment. Keep the original key and details. Never switch to a new key just because a response was lost.
+</Callout>
+
+## Resuming through the same caller
+
+Sometimes reading isn't enough, and you need the payment to carry on. Resume it through whichever caller made it in the first place.
+
+If your code called the API directly, send the identical request again with the saved key. The server returns the recorded outcome, as we saw above.
+
+If the payment came from the dashboard's Send or Faucet dialog, its key and details survive closing the dialog, refreshing and even restarting the browser. Open Payments and select Resume.
+
+If it came from the CLI, through `send`, `shield`, `unshield`, `faucet` or `wallet faucet`, rerun the same command against the same instance, but only while the CLI still holds the key. That condition needs a closer look.
+
+### When rerunning a CLI command is safe
+
+A CLI payment command saves a key in its local journal, submits once, then checks the keyed status for up to 30 seconds.
+
+If it ends without a terminal result, the key stays in the journal and the command exits nonzero. That covers a pending result, an unknown one and a rejected one. A pending or unknown result also prints `Idempotency key: …`, and includes it in `--json` output; a rejected result prints only the error. Rerunning the identical command then resumes the same payment.
+
+If the command reported a terminal result, `confirmed` or `failed`, it cleared the key. Rerunning the identical command after that makes a new payment.
+
+So rerun a CLI command only if its last run ended without a terminal result, and if you're unsure, read the keyed record first. For a batch like `ths wallet faucet --accounts 1,2,3`, all the keys stay in the journal until every payment in the batch is terminal, so retry with the same amount, pool and account list.
+
+## Mining has a different boundary
+
+Mining jobs have keys too, but the rules differ. When `ths mine` or the dashboard submits a job to `POST /api/v1/mining/jobs`, replaying an accepted key with the same block count returns the same job, and the same key with a different count returns 409. Jobs and their keys don't survive a server restart. Rerunning `ths mine` with the same count resumes the job its journal saved.
+
+The older route, `POST /api/v1/mine` with `{"blocks": N}`, uses a fresh internal key on every call, so retrying it can mine more blocks than you meant. A failed mining RPC may also have made extra blocks before it failed; a job with `progress_uncertain: true` is telling you its count is a lower bound. After a timeout, read `GET /api/v1/mining/jobs`, then compare the node's height and tip hash with what you saw before.
+
+`ths reorg` and `ths rollback` are never retried automatically. The chain change can succeed while the wallet sync after it fails, so after an error, look at the tip first.
+
+## What confirmed doesn't cover
+
+One last gap. Suppose the chain reorganizes on its own, not through `ths reorg`, and the block named by a `confirmed` payment is replaced. The wallet's balances follow the new chain, but the server doesn't go back and recheck payments it already marked `confirmed`. If you need to know that a transaction is still included, ask Zakura for it and compare its block hash with the current chain.
+
+## When the server says no
+
+So far we've dealt with silence. Most failures are louder: the server answers with an error. The errors raised by the API's handlers all share one shape. For example, a write the server could decode, sent before startup has finished, gets HTTP 503 with:
+
+```json
+{"error":{"message":"the environment is still starting","status":503}}
+```
+
+The one exception is the health probe. `GET /api/v1/health` returns 503 with its normal body, `{ok, instance, node, wallet_sync}`, rather than this shape.
+
+What should your code do when an answer does arrive? Let it decide from what it can see. If the status is 202 or 200, the server has a record for your key; follow it until `status` is terminal. If it's an error, the message in the envelope says what went wrong, and the table below says, for each status, whether to fix the request, wait and retry with the same key, or stop.
+
+A send doesn't report a shortfall as an immediate 422, though. Its POST records the intent first, and a shortfall found later shows up as a `failed` payment with a `last_error`. That's why our script in the last chapter read `last_error` rather than waiting for an HTTP error.
+
+<Accordions>
+<Accordion title="Going further: every status code">
+
+| Status | Meaning | What to do |
+| --- | --- | --- |
+| 400 | Invalid JSON, a wrong field type, or failed validation of the account, pool, amount, memo, key format or address. Body checks run first, so this can arrive even during startup. | Fix the request. Nothing was recorded. |
+| 413, 415 | The body is too large, or `Content-Type: application/json` is missing. | Fix the request. |
+| 409 | A key reused for a different payment (`idempotency key was already used for a different payment`), a mining key reused with another block count, or a mining job or chain operation already active. | For a key conflict, use the original details. For contention, retry after the other operation finishes. |
+| 422 | Insufficient funds, on a call the wallet answers synchronously. | Compare with a quote's `max_zatoshi`. A send reports a later shortfall as a `failed` payment instead. |
+| 503, still starting | `the environment is still starting` | Wait for `GET /api/v1/health` to return 200, then retry. |
+| 503, mining capacity | This server has accepted 1,024 mining jobs in its lifetime. | Waiting doesn't help. Existing jobs stay readable; for new jobs, start a fresh instance. |
+| 503, treasury or scan | The faucet treasury can't pay, or the wallet must scan first. | Check `wallet_sync` and `settled` in `GET /api/v1/status`, and mine or wait for sync before retrying. |
+| 200 with `"status": "failed"` | Not an HTTP error. The payment was recorded and ended in a terminal failure. | Read `last_error`. A new attempt needs a new key. |
+
+A request the server can't accept is checked in this order. Body problems come first: 400 for invalid JSON, wrong types or failed validation, 415 without `Content-Type: application/json`, 413 for an oversized body. A request the server can decode gets the startup 503 before its payment details are validated, so a 503 during startup says nothing about whether those details are valid. A non-null `last_error` on a pending payment can describe a problem that's being retried, and it clears when processing continues.
+
+</Accordion>
+<Accordion title="Going further: how a mining job is admitted">
+`POST /api/v1/mining/jobs` runs its checks in this order, and the first one that applies decides the answer. Before any of them, a request the server can decode gets 503 while startup is still running.
+
+1. A block count outside 1 to 10,000, or an invalid key, gets HTTP 400.
+2. A key already accepted with the same block count gets HTTP 202 and that existing job, even while it's still running or after it has completed.
+3. A key already accepted with another valid block count gets HTTP 409. Waiting doesn't help, because the key belongs to the other count.
+4. A new key while another manual job is active gets HTTP 409. Retry after it finishes.
+5. A new key while a reorg or rollback is running gets HTTP 409. Retry after it finishes.
+6. A new key after 1,024 jobs in this server's lifetime gets HTTP 503.
+
+So at capacity, a new key gets 409 while the last job is still running, and 503 once it has finished. Existing jobs stay readable, and a fresh instance starts a new history.
+</Accordion>
+<Accordion title="Going further: what counts as the same payment">
+"Same payment" means the same parsed intent, not the same bytes. A `uri` that describes a single payment is recorded as an ordinary send, so it replays like the equivalent request written with explicit fields.
+</Accordion>
+</Accordions>
+
+## Summary
+
+An idempotency key is a payment's name, and because the transaction ID can change, the key is what you store and what you look the payment up by.
+
+So when Alice's POST times out, read her payment by key. If the lookup returns a pending record, wait and read again; background work is moving it. If it returns `confirmed`, Bob is paid, and if it returns `failed`, `last_error` says why and a new attempt needs a new key. If the lookup is empty, don't conclude nothing happened: check you asked the right instance, then repeat the original request with the same key, and the server either records it now or hands back the payment it already had. From the CLI, rerun the same command only if its last run printed a key instead of a terminal result.
+
+In practice, that comes down to a few habits. Generate one key per intended payment and store it before you send. Never reuse a key for a different payment. And never rebuild a balance by adding up activity; read `GET /api/v1/accounts` once the wallet is `ready`.
+
+The last two chapters are for looking things up: [CLI and HTTP API reference](/docs/tools/thus-spoke-zakura/cli-reference) and [Troubleshooting](/docs/tools/thus-spoke-zakura/troubleshooting).
+
+<Accordions>
+<Accordion title="Sources">
+- Key handling, replay and statuses: THS `crates/ths-server/src/api/payments.rs`, `crates/ths-server/src/db/activity.rs`, `crates/ths-server/src/payments/submission.rs`.
+- Expiry and rebuild under the same key: THS `crates/ths-server/src/payments/execution.rs`, `crates/ths-server/src/payments/confirmation.rs`.
+- CLI journal and rerun rules: THS `crates/ths-cli/src/client.rs`.
+- Mining admission: THS `crates/ths-server/src/mining.rs`, `crates/ths-server/src/api/mining.rs`.
+- Error envelope and status codes: THS `crates/ths-server/src/api/error.rs`, `crates/ths-server/src/api/status.rs`.
+</Accordion>
+</Accordions>

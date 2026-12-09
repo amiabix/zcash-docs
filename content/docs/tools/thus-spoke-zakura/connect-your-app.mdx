@@ -1,0 +1,460 @@
+---
+title: Connecting your app
+description: Find an instance's endpoints, run your tests in a fresh instance, and build a script that checks Alice really paid Bob.
+---
+
+Up to now we've driven THS by hand. But the point of a private chain is to run your own code against it: a wallet you're building, a shop's payment backend, or a test suite that has to pass before you ship. How does your code find the instance, and how does it know a payment really arrived?
+
+In this chapter we'll find the endpoints, run a test command inside a throwaway instance, and then build a small Python script, a piece at a time, that makes Alice pay Bob through the HTTP API and checks that Bob got exactly what she sent.
+
+## Which interface to use
+
+An instance offers three interfaces, and as we saw in [How an instance works](/docs/tools/thus-spoke-zakura/how-an-instance-works#who-owns-which-fact), each belongs to a different owner. Pick the one that owns the fact you need.
+
+The dashboard's HTTP API, under `/api/v1/`, belongs to `ths-server`. Use it for the development accounts, balances, payments, activity and wallet sync state. Zakura's JSON-RPC is for the chain: the tip, blocks, raw transactions and the mempool. And lightwalletd's gRPC interface, which speaks plaintext, serves compact blocks to a light wallet of your own.
+
+If you're building a wallet, for example with [zcash.js](/docs/tools/zcashjs), it will normally connect to lightwalletd and scan for itself, and use THS only to get test funds. We'll come back to that at the end of the chapter.
+
+## Finding the endpoints
+
+Don't hard-code ports: whoever started the instance may have used `--port-offset`. Ask `ths` instead:
+
+```console
+$ ths endpoints --json
+{
+  "dashboard": "http://127.0.0.1:32805",
+  "rpc": "http://127.0.0.1:18232",
+  "lightwalletd": "http://127.0.0.1:9067",
+  "p2p": "127.0.0.1:18233",
+  "network": "regtest",
+  "tls": false
+}
+```
+
+`network` is always `"regtest"`, in lowercase, and `tls` is always `false`. It's worth having your code check `network` before it writes anything. That catches a configuration labelled for another network, though it only checks the label, not what the URL actually serves. So take the URL and the network together, from the THS instance you mean to use. Some gRPC clients want a bare `host:port` rather than an `http://` URL for lightwalletd.
+
+In a shell, `eval "$(ths endpoints --env)"` gives you the same information as variables. The ones you'll use most are `THS_API_URL` for the dashboard and API, `THS_ZAKURA_RPC_URL` for the node, `THS_LIGHTWALLETD_URL` for lightwalletd, and `THS_NETWORK`, which is `regtest`. Seeds and spending keys are never exported. The [reference](/docs/tools/thus-spoke-zakura/cli-reference#environment-variables) lists every variable.
+
+## Running tests in a fresh instance
+
+For a test suite, the cleanest chain is one nobody else has touched. `ths run` starts a new instance, waits until the node, lightwalletd and the wallet have settled, runs your command, and then deletes the instance:
+
+```bash
+ths run -- npm test
+ths run --timeout 180 -- sh -c 'curl -fsS "$THS_API_URL/api/v1/accounts"'
+```
+
+Your command runs with the `THS_*` variables from the previous section already set. Each run binds free ports on `127.0.0.1`, so several can run at once without colliding; that's another reason to read the variables rather than assume port 32805. The instance is called `run-<uuid>` unless you pass `--name`, and a name you pass must not already exist. A `run` instance always uses `auto` mining, with NU7 at height 1.
+
+The `--timeout`, 120 seconds by default, covers startup and settlement, not your command. Your command's exit code becomes `ths run`'s exit code, except that if cleanup fails after your command succeeded, `run` fails. Because your command owns standard output, `--json` is rejected, and interactive commands that read from the terminal aren't supported.
+
+If you'd rather keep one instance running between test runs, start it yourself and run `ths wait` before your tests touch it. It waits, 120 seconds at most by default, for the node, lightwalletd and the wallet to settle on one tip. With `--json` it prints `node_height`, `lightwalletd_height`, `wallet_scanned_height`, `wallet_sync_state`, `settled` and `settlement_blocker`.
+
+For Node.js tests, the THS repository also has a package, [`@zcashlabs/thsjs`](https://github.com/zcashlabs/thus-spoke-zakura/tree/main/packages/thsjs), that starts a fresh native instance for each test. It isn't published to npm yet; its README explains how to build it from the repository.
+
+## Asking the node
+
+`ths rpc` calls one Zakura RPC method and prints its `result`:
+
+```bash
+ths rpc getblockcount
+ths rpc getblockhash 0
+ths rpc --raw getblockchaininfo     # the whole JSON-RPC response
+ths --name alice rpc getblockcount
+```
+
+Arguments that look like JSON, such as numbers, `true`, `false`, `null`, objects and arrays, are sent as JSON, and anything else as a string. The `stop` method shuts the node down, so it needs `--yes`. From your own code, POST JSON-RPC to `THS_ZAKURA_RPC_URL`:
+
+```bash
+curl -fsS "$THS_ZAKURA_RPC_URL" -H 'content-type: application/json' \
+  --data '{"jsonrpc":"2.0","id":1,"method":"getblockchaininfo","params":[]}'
+```
+
+The node can tell you about blocks and transactions. What it can't tell you is which Ironwood notes the development wallet can spend. For that, we need the HTTP API.
+
+## A first look at the HTTP API
+
+Every route lives under the dashboard URL, and every amount is an integer number of zatoshi. Before anything else, your code should know the instance is ready. `GET /api/v1/health` returns 200 once startup has finished, Zakura and lightwalletd answer, and the wallet has published at least one snapshot. Until then it returns 503, and so does every POST that would change something.
+
+Balances come from `GET /api/v1/accounts`:
+
+```bash
+curl -fsS "$THS_API_URL/api/v1/accounts"
+```
+
+This returns accounts 1 to 5, each with its `id`, `name`, addresses, unified full viewing key, `transparent_zatoshi` and `ironwood_zatoshi`. Remember that it's the wallet's last snapshot, so check that `wallet_sync.state` in `GET /api/v1/status` is `ready` before you trust it.
+
+Payments go through `POST /api/v1/send`. You could send one with `curl` and then poll for its result by hand, but that's a lot of steps to get right, and a test should get them right every time. So let's write a script that does it for us.
+
+## A script that checks a payment
+
+The script will do what an integration test should: make one payment and prove that it arrived. It uses only the Python standard library.
+
+### Finding the instance
+
+Listing 1 works out which instance to talk to.
+
+```python title="Listing 1: assert_payment.py"
+import json
+import os
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+if "THS_API_URL" in os.environ:  # inside `ths run`, or after `eval "$(ths endpoints --env)"`
+    NETWORK, API = os.environ["THS_NETWORK"], os.environ["THS_API_URL"]
+else:
+    endpoints = json.loads(subprocess.check_output(["ths", "endpoints", "--json"], text=True))
+    NETWORK, API = endpoints["network"], endpoints["dashboard"]
+if NETWORK != "regtest":
+    sys.exit(f"refusing to run against network {NETWORK!r}")
+
+KEY = "alice-pays-bob-test-1"  # persist this before sending
+AMOUNT = 50_000_000  # 0.5 ZEC
+MEMO = "paid from the test"
+```
+
+If the script runs inside `ths run`, the environment already holds the endpoints. Otherwise it asks `ths endpoints --json`, which, with no `--name`, means the `default` instance. Either way, it refuses to go on unless the network is labelled Regtest. Inside `ths run`, THS sets both variables itself, so the label and the URL come from the same instance.
+
+Then come the payment's details. The key is fixed, which matters: running the script a second time against the same instance replays the same payment instead of making a new one. In a real application, you'd generate a key for each payment you intend to make and store it before sending.
+
+### Talking to the API
+
+Listing 2 adds two helpers.
+
+```python title="Listing 2"
+def call(method, path, body=None):
+    data = None if body is None else json.dumps(body).encode()
+    request = urllib.request.Request(
+        API + path, data=data, method=method, headers={"content-type": "application/json"}
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return response.status, response.headers, json.load(response)
+    except urllib.error.HTTPError as error:
+        try:
+            payload = json.load(error)
+        except ValueError:
+            payload = None
+        return error.code, error.headers, payload
+
+
+def fail(what, status, payload):
+    message = payload.get("error", {}).get("message") if isinstance(payload, dict) else None
+    sys.exit(f"{what}: HTTP {status}: {message or payload} (key {KEY})")
+```
+
+`call` sends one request. Whenever the server answers, it hands back three things: the HTTP status, the headers and the parsed body. `urllib` raises an exception for an error status, so we catch it and return its status and body like any other response. That way, every caller can look at the status before trusting the body. If no answer arrives at all, because the connection was refused or timed out, or the body isn't JSON, `call` raises instead, and the caller decides what that means.
+
+`fail` stops the script with a useful message. THS's API handlers report errors as `{"error": {"message": …, "status": …}}`, so when that's what came back, we print the server's message. We always print the key too, because the key is how you'd look the payment up afterwards.
+
+### Sending the payment
+
+Listing 3 makes the payment: Alice pays Bob 0.5 ZEC. It's a new payment, separate from the one in [Getting started](/docs/tools/thus-spoke-zakura), and its own key lets us rerun the test against this instance and inspect the same payment again.
+
+```python title="Listing 3"
+try:
+    status, headers, body = call("POST", "/api/v1/send", {
+        "from_account": 1, "to_account": 2,
+        "source_pool": "ironwood", "destination_pool": "ironwood",
+        "amount_zatoshi": AMOUNT, "memo": MEMO, "idempotency_key": KEY,
+    })
+except (OSError, ValueError) as error:  # no parsed answer: the server may have recorded it
+    sys.exit(f"outcome unknown ({error}). Look up payment {KEY} before submitting again")
+if status not in (200, 202):
+    fail("send rejected", status, body)
+location = headers["Location"]  # present on both 200 and 202
+```
+
+The fields mirror the CLI's options. The one that's new is `idempotency_key`, a name we chose for this payment, from 8 to 128 visible ASCII characters. Sending the same request with the same key again never pays Bob twice; it returns the payment that key already started.
+
+That's exactly what we need if the request fails without an answer. A refused connection or a timeout doesn't tell us whether the server recorded the payment, so the script doesn't guess. It stops and prints the key, and the next step is to look the payment up, as [Retries and failures](/docs/tools/thus-spoke-zakura/retries#after-a-lost-response-read-first) describes.
+
+Why accept 200 as well as 202? A new payment gets 202, with a `Location` header and the stored record, whose `status` is `preparing` and whose `txid` is still empty, because the server records the payment before it builds it. But if we're running the script again and the payment with this key has already finished, the server returns the stored record with 200. Both answers carry the `Location` of the payment record, so that's what we keep.
+
+### Waiting for the payment
+
+Listing 4 reads the payment record until it's finished.
+
+```python title="Listing 4"
+deadline = time.monotonic() + 120
+while True:
+    status, _, records = call("GET", location)
+    if status != 200:
+        fail("reading the payment", status, records)
+    payment = records[0] if records else None
+    if payment and payment["status"] == "confirmed":
+        break
+    if payment and payment["status"] == "failed":
+        sys.exit(f"payment failed: {payment['last_error']} (key {KEY})")
+    if time.monotonic() > deadline:
+        sys.exit(f"payment not confirmed after 120 s; keep key {KEY}: {payment}")
+    time.sleep(2)
+```
+
+The `Location` is the keyed read we met earlier, so it returns a one-item array, or `[]`. Every two seconds we look at the record's `status`. `confirmed` means we can move on. `failed` is final too, and `last_error` says why. Anything else is still pending, so we wait, but only for two minutes. If time runs out, the script says so and prints the key, rather than pretending to know what happened.
+
+### Waiting for the wallet
+
+A confirmed payment tells us the transaction is in a block. It doesn't yet tell us what Bob received, because the amount and memo are hidden on the public chain; only the wallet can read them. Listing 5 asks the wallet.
+
+```python title="Listing 5"
+txid = payment["txid"]
+deadline = time.monotonic() + 60
+while True:
+    status, _, record = call("GET", f"/api/v1/transactions/{txid}/wallet?account=2")
+    if status == 404:
+        fail(f"node no longer knows {txid}; reread the keyed payment", status, record)
+    if status != 200:
+        fail("reading the wallet record", status, record)
+    if record["details"] == "unavailable":
+        sys.exit(f"wallet gave up fetching {txid}; memos may be missing (key {KEY})")
+    if record["status"] == "confirmed" and record["details"] == "complete":
+        break
+    if time.monotonic() > deadline:
+        sys.exit(f"wallet record not confirmed and complete after 60 s: {record}")
+    time.sleep(2)
+```
+
+`/api/v1/transactions/{txid}/wallet` returns what the local wallet recorded about one transaction, and `?account=2` keeps only the outputs and spends that involve Bob. Two fields matter here, and they're independent. `status` says whether the transaction is currently in a block. `details` says whether the wallet has everything about it: `complete`, `pending` while memos may still be missing, or `unavailable` if it gave up. We wait until the record is both `confirmed` and `complete`.
+
+The other branches are the ways this can go wrong. A 404 means Zakura can't find the transaction on its current chain, so the right move is to read the keyed payment again and see what changed.
+
+### Checking what Bob received
+
+For our payment, the wallet record looks like this. The height, confirmations, output index and fee depend on your run. Alice's change output isn't there, because `account=2` keeps only Bob's outputs and spends.
+
+```json
+{
+  "txid": "<TXID>",
+  "status": "confirmed",
+  "mined_height": <height>,
+  "confirmations": <n>,
+  "fee_zatoshi": <fee>,
+  "details": "complete",
+  "outputs": [
+    { "pool": "ironwood", "index": <i>, "value_zatoshi": 50000000,
+      "from": 1, "to": 2, "to_address": "uregtest1…",
+      "change": false, "memo": { "text": "paid from the test" } }
+  ],
+  "spends": []
+}
+```
+
+In an output, `from` and `to` are an account number, `"faucet"`, or `null` for an outside address, and `memo` is `{"text": …}`, `{"hex": …}` or `null`. Listing 6 finishes the script by checking Bob's output.
+
+```python title="Listing 6"
+received = [o for o in record["outputs"] if o["to"] == 2 and not o["change"]]
+if len(received) != 1:
+    sys.exit(f"expected one output to Bob, got {record['outputs']}")
+output = received[0]
+if (output["pool"], output["value_zatoshi"], output["memo"]) != ("ironwood", AMOUNT, {"text": MEMO}):
+    sys.exit(f"Bob's output does not match the payment: {output}")
+print(f"Bob received {AMOUNT} zatoshi with memo {MEMO!r} in {txid}")
+```
+
+We expect exactly one output that went to Bob and isn't change, and we expect it to be in Ironwood, with the amount and memo we sent. If all that holds, the script prints:
+
+```text
+Bob received 50000000 zatoshi with memo 'paid from the test' in <TXID>
+```
+
+with the real transaction ID in place of `<TXID>`.
+
+### Running it
+
+Run the script with `python3 assert_payment.py` while the `default` instance is running in `auto` mode, or let THS make a fresh instance for it with `ths run -- python3 assert_payment.py`. In `manual` mining mode, run `ths mine 1` from another terminal while the script waits.
+
+<Callout title="What we've checked">
+  The script was run against a mock server that returns THS's response shapes, covering success, a slow payment, a failed payment, a startup 503, a 500 on the keyed read, a 404 from the wallet record, a wallet record that never confirms, a refused connection and a POST that times out. It hasn't been run against a live instance.
+</Callout>
+
+## Connecting a wallet of your own
+
+To test your own wallet against THS, point it at the instance and fund an address it derives. The steps are:
+
+1. Load the endpoints with `eval "$(ths endpoints --env)"`.
+2. Describe the network to your SDK. Regtest has no preset, so give it the genesis hash, which you can read from `THS_ZAKURA_RPC_URL`, and every activation height. On THS, every upgrade through NU6.3 activates at height 1, and NU7 at the `nu7_activation_height` from `GET /api/v1/status`, which is 1 unless the instance was started with `--nu7-height`. zcash.js shows exactly this in [Networks: custom chains](/docs/tools/zcashjs/getting-started#networks).
+3. Connect your light client to `THS_LIGHTWALLETD_URL` without TLS, as `THS_LIGHTWALLETD_TLS=false` says.
+4. Derive a receiving address in your wallet and fund it with `ths faucet <address> --amount 1`.
+5. Sync your wallet until it sees the note.
+
+In `auto` mode, the faucet mines its own confirming block, and in `interval` and `mempool` modes the background miner does. In `manual` mode, run `ths mine 1` from another terminal while the faucet command waits. And note that `ths wait` only waits for THS's own wallet, not yours.
+
+<Accordions>
+<Accordion title="The whole program">
+
+```python title="assert_payment.py"
+import json
+import os
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+if "THS_API_URL" in os.environ:  # inside `ths run`, or after `eval "$(ths endpoints --env)"`
+    NETWORK, API = os.environ["THS_NETWORK"], os.environ["THS_API_URL"]
+else:
+    endpoints = json.loads(subprocess.check_output(["ths", "endpoints", "--json"], text=True))
+    NETWORK, API = endpoints["network"], endpoints["dashboard"]
+if NETWORK != "regtest":
+    sys.exit(f"refusing to run against network {NETWORK!r}")
+
+KEY = "alice-pays-bob-test-1"  # persist this before sending
+AMOUNT = 50_000_000  # 0.5 ZEC
+MEMO = "paid from the test"
+
+
+def call(method, path, body=None):
+    data = None if body is None else json.dumps(body).encode()
+    request = urllib.request.Request(
+        API + path, data=data, method=method, headers={"content-type": "application/json"}
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return response.status, response.headers, json.load(response)
+    except urllib.error.HTTPError as error:
+        try:
+            payload = json.load(error)
+        except ValueError:
+            payload = None
+        return error.code, error.headers, payload
+
+
+def fail(what, status, payload):
+    message = payload.get("error", {}).get("message") if isinstance(payload, dict) else None
+    sys.exit(f"{what}: HTTP {status}: {message or payload} (key {KEY})")
+
+
+try:
+    status, headers, body = call("POST", "/api/v1/send", {
+        "from_account": 1, "to_account": 2,
+        "source_pool": "ironwood", "destination_pool": "ironwood",
+        "amount_zatoshi": AMOUNT, "memo": MEMO, "idempotency_key": KEY,
+    })
+except (OSError, ValueError) as error:  # no parsed answer: the server may have recorded it
+    sys.exit(f"outcome unknown ({error}). Look up payment {KEY} before submitting again")
+if status not in (200, 202):
+    fail("send rejected", status, body)
+location = headers["Location"]  # present on both 200 and 202
+
+deadline = time.monotonic() + 120
+while True:
+    status, _, records = call("GET", location)
+    if status != 200:
+        fail("reading the payment", status, records)
+    payment = records[0] if records else None
+    if payment and payment["status"] == "confirmed":
+        break
+    if payment and payment["status"] == "failed":
+        sys.exit(f"payment failed: {payment['last_error']} (key {KEY})")
+    if time.monotonic() > deadline:
+        sys.exit(f"payment not confirmed after 120 s; keep key {KEY}: {payment}")
+    time.sleep(2)
+
+txid = payment["txid"]
+deadline = time.monotonic() + 60
+while True:
+    status, _, record = call("GET", f"/api/v1/transactions/{txid}/wallet?account=2")
+    if status == 404:
+        fail(f"node no longer knows {txid}; reread the keyed payment", status, record)
+    if status != 200:
+        fail("reading the wallet record", status, record)
+    if record["details"] == "unavailable":
+        sys.exit(f"wallet gave up fetching {txid}; memos may be missing (key {KEY})")
+    if record["status"] == "confirmed" and record["details"] == "complete":
+        break
+    if time.monotonic() > deadline:
+        sys.exit(f"wallet record not confirmed and complete after 60 s: {record}")
+    time.sleep(2)
+
+received = [o for o in record["outputs"] if o["to"] == 2 and not o["change"]]
+if len(received) != 1:
+    sys.exit(f"expected one output to Bob, got {record['outputs']}")
+output = received[0]
+if (output["pool"], output["value_zatoshi"], output["memo"]) != ("ironwood", AMOUNT, {"text": MEMO}):
+    sys.exit(f"Bob's output does not match the payment: {output}")
+print(f"Bob received {AMOUNT} zatoshi with memo {MEMO!r} in {txid}")
+```
+
+</Accordion>
+<Accordion title="Going further: a payment sent with curl">
+Here is a send made by hand. It's a separate payment from the script's, with its own key, so don't run it as well unless you mean to pay Bob again.
+
+```bash
+curl -i "$THS_API_URL/api/v1/send" -H 'content-type: application/json' --data '{
+  "from_account": 1,
+  "to_account": 2,
+  "source_pool": "ironwood",
+  "destination_pool": "ironwood",
+  "amount_zatoshi": 50000000,
+  "memo": "paid from the API",
+  "idempotency_key": "alice-pays-bob-api-1"
+}'
+```
+
+The server answers HTTP 202, with a `Location: /api/v1/activity?idempotency_key=alice-pays-bob-api-1` header and the stored payment record. Here's its shape, with illustrative values:
+
+```json
+{
+  "id": "…",
+  "kind": "send",
+  "from_account": 1,
+  "to_account": 2,
+  "to_address": null,
+  "source_pool": "ironwood",
+  "destination_pool": "ironwood",
+  "amount_zatoshi": 50000000,
+  "txid": "",
+  "block_hash": null,
+  "status": "preparing",
+  "created_at": "YYYY-MM-DD HH:MM:SS",
+  "last_error": null
+}
+```
+
+The `status` is `preparing` and the `txid` is empty, because, as we saw in the last chapter, the server records the payment before it builds it. `id` is the record's own identifier, neither the key nor the transaction ID, and `amount_zatoshi` doesn't include the fee. To follow the payment, read the `Location` path until `status` is `confirmed` or `failed`.
+</Accordion>
+<Accordion title="Going further: listening for changes">
+`GET /api/v1/events` is a server-sent event stream. Each `update` event carries one topic: `wallet`, `chain`, `sync`, `mining` or `resync`. An event is a hint to fetch fresh state, not data in itself. There's no replay, and `resync` means you missed updates, so fetch fresh state every time you connect.
+
+```bash
+curl -N "$THS_API_URL/api/v1/events"
+```
+</Accordion>
+<Accordion title="Going further: the faucet over HTTP">
+`POST /api/v1/faucet` pays a development account from the treasury:
+
+```bash
+curl -i "$THS_API_URL/api/v1/faucet" -H 'content-type: application/json' \
+  --data '{"account_id":2,"pool":"transparent","amount_zatoshi":100000000,"idempotency_key":"fund-bob-1"}'
+```
+
+It pays at most 500000000 zatoshi, which is 5 ZEC. For a Regtest address outside the accounts, `POST /api/v1/faucet/address` takes `{address, amount_zatoshi, idempotency_key}` and returns `{address, destination_pool, amount_zatoshi, txid, block_hash, status, last_error}`. Read it back with `GET /api/v1/faucet/address?idempotency_key=<key>`. It accepts the same addresses as `ths faucet`: transparent, unified with an Ironwood receiver, or unified with only a transparent receiver, which is paid transparently. A unified address with a Sapling receiver but no Orchard receiver is rejected.
+</Accordion>
+<Accordion title="Going further: two spellings of the same thing">
+`ths endpoints` spells the network `"regtest"`, but `GET /api/v1/status` spells it `"Regtest"`, so compare them without regard to case if you check both. The status response also names the RPC endpoint `zakura_rpc`, where `ths endpoints` calls it `rpc`.
+</Accordion>
+<Accordion title="Going further: browser wallets">
+zcash.js requires a browser's lightwalletd endpoint to speak gRPC-Web and to allow your page's origin through CORS; a native gRPC endpoint isn't enough. THS publishes lightwalletd as plaintext native gRPC, and its sources don't describe a gRPC-Web endpoint. So test browser builds through a gRPC-Web endpoint you provide, or test the wallet logic under Node.
+</Accordion>
+</Accordions>
+
+## Summary
+
+Your code finds an instance through `ths endpoints` or the `THS_*` variables, never through hard-coded ports, and checks that the network is Regtest before it writes anything. `ths run` gives a test suite a fresh instance of its own and cleans it up afterwards. And a payment made through the API is a keyed record that you follow until it's terminal, then confirm from the wallet's side before you believe what Bob received.
+
+Our script handled a few failures, but only by stopping. What should your code do when a response is lost and it doesn't know whether Alice paid? Next: [Retries and failures](/docs/tools/thus-spoke-zakura/retries).
+
+<Accordions>
+<Accordion title="Sources">
+- Endpoints, `ths run` and `ths wait`: THS `book/connect-an-app.md`, `book/cli.md`, `crates/ths-cli/src/runtime/instance.rs`.
+- Health, status and accounts: THS `crates/ths-server/src/api/status.rs`.
+- Send and faucet routes: THS `crates/ths-server/src/api/payments.rs`.
+- Wallet transaction record: THS `crates/ths-server/src/api/explorer.rs`, `crates/ths-server/src/wallet/history.rs`.
+- Error envelope: THS `crates/ths-server/src/api/error.rs`.
+</Accordion>
+</Accordions>

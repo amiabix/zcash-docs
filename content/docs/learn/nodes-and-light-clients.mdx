@@ -1,0 +1,104 @@
+---
+title: Nodes and light clients
+description: Full nodes, lightwalletd, compact blocks, and how a wallet syncs.
+---
+
+Alice's wallet has sent her signed transaction, and a node has accepted a block containing it. But Bob's phone still shows zero. Why?
+
+Because between the chain and Bob's phone sits a stack of software, and every layer has to catch up. In this chapter we'll follow Alice's transaction through that stack, watch Bob's wallet find his 1 ZEC, and work out when either of them can trust the balance on their screen.
+
+## Three layers
+
+A Zcash app usually talks to three layers. A full node validates every block. An indexer, usually lightwalletd, turns the node's blocks into a compact stream. And a wallet scans that stream for its own notes. Bob's 1 ZEC appears only after lightwalletd has indexed the block and Bob's wallet has scanned it. Let's take the layers from the bottom up.
+
+<Topology />
+
+## Full nodes
+
+A full node checks every block against the consensus rules. It keeps the chain state, meaning the transparent UTXOs, the note commitment trees and the nullifier sets, and it runs a mempool of transactions waiting to be mined and relays them to its peers. When Alice's transaction arrives, a node is what checks its proof, its signatures and its nullifiers before passing it on.
+
+Since NU6.3, the full validators are nodes descended from Zebra. `zcashd`, the original C++ node, didn't implement NU6.3. [Zakura](https://github.com/zakura-core/zakura) is one Zebra descendant: a consensus-compatible Rust full node focused on performance.
+
+Zakura is a validator, not a wallet. Its JSON-RPC interface is modeled on the `zcashd` methods that lightwalletd uses, and it has no wallet methods. Its RPC is off by default, and when you turn it on you should bind it to `127.0.0.1`. [Zakura JSON-RPC](/docs/reference/zakura-rpc) lists the methods, and [Networks and constants](/docs/reference/networks-and-constants) lists the default ports.
+
+## lightwalletd and compact blocks
+
+A phone can't download and validate every block, so the light client protocol adds a server in the middle. lightwalletd follows a full node over JSON-RPC, strips each block down to what a wallet needs, and serves the result over gRPC.
+
+That stripped-down block is called a compact block. For each note created, it keeps the note commitment, an ephemeral key, and the first 52 bytes of the ciphertext, just enough for a wallet to try decrypting it. For each note spent, it keeps the nullifier. A Sapling Spend becomes just its nullifier and a Sapling Output just its creation side, while an Orchard or Ironwood Action carries both. It drops the proofs and the memos. A wallet that streams a range of blocks receives only shielded data by default.
+
+## How a wallet syncs
+
+Now let's follow Bob's wallet as it finds his money.
+
+It starts at a birthday, the height it begins scanning from. For a brand-new key, that's roughly when the key was created, since nothing could have been sent to it earlier. For a restored key, the birthday has to be early enough to cover everything ever sent to it. If you don't know, scan from much earlier.
+
+From the birthday, Bob's wallet streams compact blocks up to the tip. For each relevant output, it tries to decrypt the note with its incoming viewing keys. This is called trial decryption. Almost every attempt fails. One succeeds, on an output in the block that mined Alice's transaction, and that's Bob's 1 ZEC.
+
+Once a wallet has found its notes, it watches new blocks for their nullifiers, which is how Alice's wallet notices her 3 ZEC note has been spent. It updates the witness for each unspent note, so it can spend it later. And when it needs a memo, like Alice's "Thanks!", it fetches that one full transaction from the server.
+
+Scan time grows with the number of blocks since the birthday, not with the number of payments received. A good birthday is the cheapest optimization you have.
+
+## Who knows what
+
+Each layer is the source of truth for something different. The full node owns the chain tip, both its height and its hash, and the mempool. lightwalletd owns the compact block index. The wallet owns your notes, your witnesses and your spendable balance.
+
+<SyncLag />
+
+That's Bob's zero balance: the block exists on the node, but lightwalletd hasn't indexed it yet, or the index is ahead of his wallet's scan. When a balance looks wrong, check these lags first, and show users the node tip, the scanned height and the spendable balance separately while they disagree. [Thus Spoke Zakura](/docs/tools) runs all three layers on Regtest so you can watch this happen. And when the chain reorganizes, the wallet has to roll back to a block both chains share, comparing hashes and not just heights, and scan again.
+
+## When can a wallet act on a balance?
+
+"Synced" sounds like one thing, but it's several separate checks. A balance is trustworthy only when all of them pass:
+
+- The server is on the right network. Check its genesis hash and consensus branch ID, not just a network name.
+- The wallet trusts the server's view of the best chain. Trial decryption protects privacy, but it does nothing against a server that withholds blocks or reports an old tip.
+- The wallet's scan has reached the server's tip.
+- Received notes have enough confirmations. That's SDK policy: zcash.js, for example, defaults to 3 confirmations.
+
+Even then, a trustworthy balance isn't the same as an amount you can send. A view-only account can see a balance and spend nothing. Notes reserved by a pending payment aren't available to a second one. And the SDK's spending policy decides which pools it will spend from: zcash.js by default spends only Ironwood notes, so confirmed Sapling funds and restored Orchard funds count toward the total but not toward what can be sent.
+
+So the number to enable a Send button with is the SDK's spendable amount, which in zcash.js is `amounts.ironwood.spendable`, not the total. Alice's 1.9999 ZEC change joins her spendable balance only once it has enough confirmations.
+
+## The light client's trust model
+
+The light client protocol treats the lightwalletd server as honest but curious. You trust it to give a correct view of the best chain, and it shouldn't learn which transactions belong to the wallet.
+
+A server like that can't learn your keys, see your shielded balance, or steal funds. But it can still learn things from the requests it serves: the height your wallet starts syncing from, which full transactions it fetches, and your IP address and the timing of your requests. Those can reveal that you sent or received, and when.
+
+That leads straight to the question the next chapter answers: who, exactly, can see what?
+
+<Accordions>
+<Accordion title="Going further: what a wallet scans">
+Which keys and pools a wallet scans depends on the account. ZIP 326, a draft, says for example that an account born after NU6.3 shouldn't scan Orchard ciphertexts at all, since it can't have received Orchard funds. A single-block request to lightwalletd also includes transparent inputs and outputs.
+
+ZIP 307 still describes compact blocks for Sapling only. Current servers also carry Orchard-protocol Actions, but no ZIP specifies that encoding, so rely on the lightwallet protocol version your SDK supports rather than ZIP 307's text.
+</Accordion>
+<Accordion title="Going further: blocks per day since NU7">
+At NU7's 25-second target spacing, the chain grows by about 3,456 blocks a day, three times the earlier rate. A wallet that has been offline for a week has about 24,000 blocks to scan. These numbers are calculated from the target spacing, not measured.
+</Accordion>
+<Accordion title="Going further: historical blocks and checkpoints">
+For old history, nodes may rely on built-in checkpoints instead of re-verifying everything. Zakura, for instance, ships checkpoints covering NU7 and by default skips verifying historical Sprout proofs.
+</Accordion>
+<Accordion title="Going further: running legacy zcashd wallet code">
+Zakura can run `zcashd` as a P2P sidecar with `zakurad start --zcashd-compat`. Zakura faces the network and enforces consensus, and the sidecar keeps the `zcashd` wallet RPCs so old integrations keep working. The sidecar wallet can't use Ironwood at all, rejects Orchard operations from NU6.3 on, and handles only transparent and Sapling. Treat it as a bridge while you migrate, not a target.
+</Accordion>
+<Accordion title="Going further: Regtest network checks">
+On Regtest, servers may report the network as `test` or `regtest`. zcash.js accepts either, and checks the genesis hash, Sapling activation and the branch ID instead.
+</Accordion>
+</Accordions>
+
+## Summary
+
+A full node validates the chain, lightwalletd serves it as compact blocks, and a wallet scans those blocks from its birthday, trial-decrypting outputs to find its own notes and watching nullifiers to see them spent. Each layer can lag the one below it, so "synced" is really several checks, and even a trustworthy balance isn't the same as a spendable one.
+
+Next, we'll take everyone who touched Alice's payment and ask what each of them learned: [Privacy model](/docs/learn/privacy-model).
+
+<Accordions>
+<Accordion title="Sources">
+- Light client protocol, compact blocks and the trust model: [ZIP 307](https://zips.z.cash/zip-0307) (Draft).
+- `zcashd` and NU6.3: [ZIP 258](https://zips.z.cash/zip-0258). Wallet scanning: [ZIP 326](https://zips.z.cash/zip-0326) (Draft).
+- Zakura: its `README.md`, `docs/zcashd-compat.md` and the `zakura-rpc` crate.
+- zcash.js balances and network checks: `zcashjs/docs/api/queries.md`, `wallet-runtime.md`, `light-client.md`.
+</Accordion>
+</Accordions>

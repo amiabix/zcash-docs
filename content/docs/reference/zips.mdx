@@ -1,0 +1,150 @@
+---
+title: ZIP index for developers
+description: The Zcash Improvement Proposals that matter when you build today, grouped by topic, with status and why each one matters.
+---
+
+The Zcash protocol is written down in two places: the [protocol specification](https://zips.z.cash/protocol/protocol.pdf), and the ZIPs, short for Zcash Improvement Proposals. There are more than 150 ZIP numbers, and many of them are history now. This page picks out the ones that change what your code does today, and groups them by topic.
+
+The statuses come from the [ZIP index](https://github.com/zcash/zips/blob/main/README.rst) as of NU7. If you're not sure what Final, Active, Proposed or Draft mean for you, [Reference](/docs/reference#how-to-read-the-status-labels) explains them. Before you rely on anything marked Draft or Proposed, check the index again, because those can change.
+
+## Transactions and fees
+
+These ZIPs decide what a valid transaction looks like, how its ID is computed, how long it lives and what it should pay.
+
+| ZIP | Title | Status | Why you care |
+| --- | --- | --- | --- |
+| [225](https://zips.z.cash/zip-0225) | Version 5 Transaction Format | Final | v5 is still valid. It carries transparent, Sapling and Orchard bundles, but no Ironwood |
+| [229](https://zips.z.cash/zip-0229) | Version 6 Transaction Format | Final | The only format with an Ironwood bundle. Moves anchors into authorizing data, so you can re-anchor without changing the txid |
+| [244](https://zips.z.cash/zip-0244) | Transaction Identifier Non-Malleability | Final | How v5 and v6 txids and signature hashes are computed, personalized with the branch ID |
+| [2003](https://zips.z.cash/zip-2003) | Disallow version 4 transactions | Final | v4 is invalid from NU7, including transparent-only and Sapling v4, so Sprout funds can no longer move |
+| [203](https://zips.z.cash/zip-0203) | Transaction Expiry | Final | The `nExpiryHeight` rules. The recommended default delta is 120 blocks from NU7 |
+| [317](https://zips.z.cash/zip-0317) | Proportional Transfer Fee Mechanism | Revision 0 Active, Revision 1 Active, Revision 2 Proposed | The conventional fee: 5,000 zatoshis per logical action, at least 2 actions. Revision 1, from NU6.3, counts Ironwood Actions |
+| [209](https://zips.z.cash/zip-0209) | Prohibit Out-of-Range Chain Value Pool Balances | Final | The turnstile. Covers Ironwood since NU6.3 |
+| [235](https://zips.z.cash/zip-0235) | Remove 60% of Transaction Fees From Circulation | Final | NU7 sends 60% of fees to the NSM. Works at the block level, with no transaction field |
+| [236](https://zips.z.cash/zip-0236) | Blocks should balance exactly | Final | The coinbase must claim exactly its total input value. Since NU7 that's `BlockSubsidy(height) + MinerFees(height) + totalDeferredInput(height)`, where `MinerFees` is the block's fees minus the NSM contribution from ZIP 235. A template that claims all the fees is invalid. Matters for block templates |
+| [239](https://zips.z.cash/zip-0239) | Relay of Version 5 Transactions | Final | Peers relay v5 and later transactions by txid plus a commitment to the authorizing data |
+| [401](https://zips.z.cash/zip-0401) | Addressing Mempool Denial-of-Service | Active | Mempool eviction against transaction flooding: low-fee transactions carry an eviction penalty |
+
+## Addresses and keys
+
+These cover how keys are derived from a seed and how addresses and viewing keys are written down.
+
+| ZIP | Title | Status | Why you care |
+| --- | --- | --- | --- |
+| [32](https://zips.z.cash/zip-0032) | Shielded Hierarchical Deterministic Wallets | Final | Seed-to-account key derivation for Sapling and the Orchard protocol |
+| [316](https://zips.z.cash/zip-0316) | Unified Addresses and Unified Viewing Keys | Revision 0 Active, Revision 1 Withdrawn, Revision 2 Draft | Unified address and viewing key encoding, and receiver priority. Revision 0, with `u`, `uview` and `uivk`, is what you emit today |
+| [320](https://zips.z.cash/zip-0320) | Defining an Address Type to which funds can only be sent from Transparent Addresses | Active | TEX addresses, `tex` and `textest`. Accept them, and pay them from transparent inputs only |
+| [173](https://zips.z.cash/zip-0173) | Bech32 Format | Final | The encoding behind Sapling addresses and keys |
+| [2005](https://zips.z.cash/zip-2005) | Ironwood Quantum Recoverability | Final | Ironwood notes use lead byte `0x03`, and the `use_qsk` key variants change derived addresses |
+| [212](https://zips.z.cash/zip-0212) | Allow Recipient to Derive Ephemeral Secret from Note Plaintext | Final | The note plaintext format since Canopy. Lets the recipient check that the sender knew the ephemeral key, which protects diversified-address unlinkability |
+
+## Wallets and payments
+
+Most of these are wallet conventions rather than consensus rules, and several are still drafts. Read a draft for what it constrains. ZIP 302, for example, tells a wallet how to interpret memo bytes, and says outright that it defines no consensus rules. So a text memo that fails to decode is an error your wallet reports, while the transaction carrying it stays perfectly valid.
+
+| ZIP | Title | Status | Why you care |
+| --- | --- | --- | --- |
+| [321](https://zips.z.cash/zip-0321) | Payment Request URIs | Active | `zcash:` URIs for invoices and QR codes, including requests to several recipients and base64url memos |
+| [302](https://zips.z.cash/zip-0302) | Standardized Memo Field Format | Draft | How to read the 512-byte memo: text, "no memo" with `0xF6`, or arbitrary data with `0xFF` |
+| [315](https://zips.z.cash/zip-0315) | Best Practices for Wallet Implementations | Draft | Wallet guidance on confirmations for trusted and untrusted funds, anchor depth and expiry |
+| [374](https://zips.z.cash/zip-0374) | Partially Created Zcash Transaction Format | Revision 0 Draft | PCZT: passing a transaction between the parties that build, prove and sign it, such as a hardware signer |
+| [312](https://zips.z.cash/zip-0312) | FROST for Spend Authorization Multisignatures | Draft | Threshold signing for shielded spends |
+| [325](https://zips.z.cash/zip-0325) | Account Metadata Keys | Draft | Keys derived from the account seed to encrypt off-chain wallet metadata |
+| [324](https://zips.z.cash/zip-0324) | URI-Encapsulated Payments | Draft | Sending funds through a messaging app as a URI that holds an ephemeral spending key |
+| [311](https://zips.z.cash/zip-0311) | Zcash Payment Disclosures | Draft | Letting a sender prove to a third party that they paid a shielded address |
+| [48](https://zips.z.cash/zip-0048) | Transparent Multisig Wallets | Draft | Wallet conventions for transparent multisig |
+
+## Light clients
+
+There's one ZIP here, and it only goes part of the way. It describes the lightwalletd model for Sapling; the compact form of Orchard-protocol Actions has no ZIP. [Nodes and light clients](/docs/learn/nodes-and-light-clients) fills in the rest.
+
+| ZIP | Title | Status | Why you care |
+| --- | --- | --- | --- |
+| [307](https://zips.z.cash/zip-0307) | Light Client Protocol for Payment Detection | Draft | The lightwalletd model and compact blocks, for Sapling only |
+
+## Network upgrades
+
+These explain how upgrades switch on, and record the deployments that came before Ironwood. The constants for every upgrade are in [Networks and constants](/docs/reference/networks-and-constants#network-upgrades-branch-ids-and-heights).
+
+| ZIP | Title | Status | Why you care |
+| --- | --- | --- | --- |
+| [200](https://zips.z.cash/zip-0200) | Network Upgrade Mechanism | Final | Activation heights and branch IDs: how every upgrade switches on |
+| [201](https://zips.z.cash/zip-0201) | Network Peer Management for Overwinter | Final | Nodes drop peers below an upgrade's minimum protocol version |
+| [252](https://zips.z.cash/zip-0252) | Deployment of the NU5 Network Upgrade | Final | Introduced Orchard and v5 |
+| [253](https://zips.z.cash/zip-0253) | Deployment of the NU6 Network Upgrade | Final | Branch ID and heights for NU6 |
+| [255](https://zips.z.cash/zip-0255) | Deployment of the NU6.1 Network Upgrade | Final | Branch ID and heights for NU6.1 |
+| [256](https://zips.z.cash/zip-0256) | Deployment of Consensus Bug Fixes Between NU6.1 and NU6.2 | Final | Records the consensus and denial-of-service fixes made between those upgrades |
+| [257](https://zips.z.cash/zip-0257) | Deployment of the Orchard Temporary Vulnerability Mitigation and NU6.2 Network Upgrade | Final | The Orchard soundness fix that led to Ironwood |
+
+## Ironwood and NU6.3
+
+NU6.3 created Ironwood and closed Orchard to new value. These are the ZIPs that made that happen, plus the two drafts that tell wallets how to cope.
+
+| ZIP | Title | Status | Why you care |
+| --- | --- | --- | --- |
+| [258](https://zips.z.cash/zip-0258) | Deployment of the NU6.3 Network Upgrade | Final | Creates Ironwood and closes Orchard to new value and to coinbase. `zcashd` does not implement it |
+| [229](https://zips.z.cash/zip-0229) | Version 6 Transaction Format | Final | Defines the Ironwood pool and its bundle |
+| [2005](https://zips.z.cash/zip-2005) | Ironwood Quantum Recoverability | Final | Quantum-recoverable note plaintexts for Ironwood |
+| [2006](https://zips.z.cash/zip-2006) | Restricting Transfers into the Orchard Pool | Final | Orchard Actions must pay the same receiver they spend from, in v5 and v6 |
+| [213](https://zips.z.cash/zip-0213) | Shielded Coinbase | Final | Coinbase may pay to Sapling and Ironwood, not Orchard |
+| [317](https://zips.z.cash/zip-0317), Revision 1 | Proportional Transfer Fee Mechanism | Active | Ironwood Actions count toward the fee |
+| [326](https://zips.z.cash/zip-0326) | NU6.3 Consequences for Wallets | Draft | Pay external Orchard receivers into Ironwood, scan both Orchard-protocol pools, handle `use_qsk` |
+| [318](https://zips.z.cash/zip-0318) | Orchard to Ironwood Migration | Draft | How wallets should move Orchard funds into Ironwood without linking them |
+
+## NU7
+
+NU7 is the latest upgrade on Mainnet. It brought 25-second blocks, a shielded budget per block, and a new home for part of every block's fees.
+
+| ZIP | Title | Status | Why you care |
+| --- | --- | --- | --- |
+| [259](https://zips.z.cash/zip-0259) | Deployment of the NU7 Network Upgrade | Final | The NU7 constants. Activated on Mainnet at 3,543,405 |
+| [218](https://zips.z.cash/zip-0218) | 25-second Block Target Spacing | Final | 25-second blocks, the 330-unit shielded budget, the 120-block default expiry |
+| [2003](https://zips.z.cash/zip-2003) | Disallow version 4 transactions | Final | No v4 from NU7 |
+| [235](https://zips.z.cash/zip-0235) | Remove 60% of Transaction Fees From Circulation | Final | The fee split between the NSM and the miner |
+| [237](https://zips.z.cash/zip-0237) | Network Sustainability Mechanism: Halving-Preserving Issuance | Final | From the reissuance height, blocks reissue part of the NSM balance |
+| [207](https://zips.z.cash/zip-0207) | Funding Streams | Final, Revision 2 for NU7 | Funding-stream address periods stretched in proportion to 25-second blocks. Matters for block templates |
+| [214](https://zips.z.cash/zip-0214) | Consensus rules for a Zcash Development Fund | Final, Revision 3 for NU7 | Keeps the Revision 2 funding streams until the third halving, and changes the Mainnet `FS_FPF_ZCG_H3` recipient address from NU7, following [ZIP 2008](https://zips.z.cash/zip-2008). Template authors must use the updated address list |
+
+One trap to avoid: don't cite [ZIP 254](https://zips.z.cash/zip-0254). It's an earlier NU7 deployment that was withdrawn.
+
+## Drafts to watch
+
+None of these is a settled consensus or wallet rule on Mainnet. They're worth tracking, but not worth building on yet. A draft can still have an implementation scheduling it, as NU8 shows.
+
+| ZIP | Title | Status | What would change |
+| --- | --- | --- | --- |
+| [280](https://zips.z.cash/zip-0280) | Deployment of the NU8 Network Upgrade | Draft | Post-quantum transparent outputs, the v7 format, and Sapling closed to deposits. Branch ID `0x42E13092`. The ZIP leaves both activation heights to be determined; Zakura, as its own implementation choice, schedules it on Testnet at 4,726,000 |
+| [219](https://zips.z.cash/zip-0219) | Disabling Addition of New Value to the Sapling Chain Value Pool | Draft | No new value into Sapling from NU8 |
+| [2009](https://zips.z.cash/zip-2009) | Reduce Marginal Fee to 1000 Zatoshis and Raise the Weight Ratio Cap to 10 | Proposed | ZIP 317 Revision 2, with a smallest fee of 2,000 zatoshis. Not part of NU7 |
+| [316](https://zips.z.cash/zip-0316), Revision 2 | Unified Addresses and Unified Viewing Keys | Draft | New prefixes `zu`, `tu`, `uvf` and `uvi` |
+| [248](https://zips.z.cash/zip-0248) | Extensible Transaction Format | Draft | v7: new bundle types without breaking parsers |
+| [2002](https://zips.z.cash/zip-2002) | Explicit Fees | Draft | The fee becomes an explicit field in v7 |
+| [233](https://zips.z.cash/zip-0233) | Network Sustainability Mechanism: Removing Funds From Circulation | Draft | Voluntarily removing funds to the NSM. Listed for NU8 |
+| [223](https://zips.z.cash/zip-0223) | Reduce Block Target Spacing from 25 to 20 Seconds | Draft | 20-second blocks, with shielded limits cut by 20% |
+| [231](https://zips.z.cash/zip-0231) | Memo Bundles | Draft | Memos move out of outputs into one bundle per transaction |
+
+## Withdrawn and obsolete
+
+Code that still points at one of these is describing something that never shipped, or that was replaced. The v6 format that did ship is ZIP 229, so anything citing ZIP 230 or 246 is out of date.
+
+| ZIP | Title | Status |
+| --- | --- | --- |
+| [230](https://zips.z.cash/zip-0230) | Withdrawn Version 6 Transaction Format | Withdrawn |
+| [246](https://zips.z.cash/zip-0246) | Digests for the Withdrawn Version 6 Transaction Format | Withdrawn |
+| [254](https://zips.z.cash/zip-0254) | Deployment of the NU7 Network Upgrade (Withdrawn) | Withdrawn |
+| [313](https://zips.z.cash/zip-0313) | Reduce Conventional Transaction Fee to 1000 zatoshis | Obsolete |
+
+## Summary
+
+Build against the Final and Active ZIPs. Between them they cover transaction formats, fees, addresses and payment URIs today. If you handle Orchard funds, ZIP 326 and ZIP 318 are the only written guidance for wallets after NU6.3, so follow them, knowing they're still drafts.
+
+For anything under "Drafts to watch", keep your assumptions behind a flag you can flip when the status changes.
+
+Next, moving an older integration onto this stack: [Migrating from zcashd](/docs/reference/migrating-from-zcashd).
+
+<Accordions>
+<Accordion title="Sources">
+- Numbers, titles and statuses: the ZIP index, `README.rst`, and each ZIP's header, at zcash/zips commit `31fabec` (8 December 2026).
+- The NU8 Testnet height: Zakura commit `bc77ed7`.
+</Accordion>
+</Accordions>

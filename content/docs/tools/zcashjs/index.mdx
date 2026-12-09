@@ -1,0 +1,48 @@
+---
+title: zcash.js
+description: A TypeScript SDK for reading the Zcash chain and running a private wallet in Node, browsers and React Native.
+---
+
+Say you want to build a Zcash wallet in TypeScript. Your app needs to hold Alice's keys, find the money people send her, show her balance, and let her pay Bob without telling the world about it. It also needs to survive the app crashing halfway through a payment. That's a lot of machinery, and most of it is hard to get right.
+
+zcash.js is a TypeScript SDK from Zcash Labs that does this work for you. It reads the chain from a server you choose, and it runs a local wallet: the keys, a database of what the wallet has found, balances, and payments your code plans, reviews, signs and sends. The same import works in Node, in browsers and in React Native. The heavy lifting happens in the Zakura wallet core, which ships inside the package as WebAssembly, or as a native library on React Native, so there's no Rust toolchain to install.
+
+The next few chapters read like a short book. First we'll read a public chain without a wallet. Then we'll start `alice.ts`, a wallet program we'll keep growing until Alice pays Bob 1 ZEC from her 3 ZEC note and sees the payment confirm.
+
+## Three clients
+
+zcash.js gives you three ways in, and you pick by what you need to hold.
+
+<ZjsThreeClients />
+
+The public client talks to a full node over JSON-RPC. The light client talks to lightwalletd, the server that light wallets use. Neither of them keeps anything: you ask a question, you get an answer. They're enough if all you want is to read blocks, watch a transaction or stream compact blocks into an indexer.
+
+The wallet client is different. It owns a database and a wallet engine, and it uses a light client to scan blocks and submit transactions. Everything that touches Alice's money goes through it. If you already have all three, `createZcashClient` groups them and checks that they agree on the network, but it doesn't create or own them. For how full nodes, lightwalletd and light wallets fit together, see [Nodes and light clients](/docs/learn/nodes-and-light-clients).
+
+## The life of a wallet
+
+Here's the path a wallet follows, and the path these chapters follow too.
+
+<ZjsWalletLifecycle />
+
+Two ideas run through all of it. The first is that nothing happens behind your back. Opening a wallet doesn't scan the chain, creating an account doesn't give the wallet the power to spend, and planning a payment doesn't sign it. Each step is a call you make, so your code always knows where it is.
+
+The second is that a payment is a record, not just a function call. When you plan a payment, the wallet writes it down in its database, and every later step adds to that record: the signed bytes, each attempt to send them. If the app crashes, you reopen the wallet and pick up the same payment where it stopped, instead of guessing and possibly paying twice. We'll lean on this in [When things go wrong](/docs/tools/zcashjs/operations-and-errors).
+
+## The version we use
+
+These chapters use `1.0.0-rc.1`, the release candidate published on npm under the `next` tag, and every listing was typechecked against it. The package calls itself experimental, and some deployments aren't qualified yet: [Shipping a wallet](/docs/tools/zcashjs/shipping#current-limits) lists them. A newer candidate, rc.2, is on the repository's main branch but not published. Where it behaves differently, the chapters say so in a "Going further" section rather than in the main story.
+
+## Summary
+
+zcash.js gives you two stateless readers and one wallet that keeps state. The wallet makes every step explicit and records every payment, which is what lets an app recover from a crash without paying twice. In the chapters ahead we'll use all three clients, but most of our time goes to the wallet.
+
+Next: [Getting started](/docs/tools/zcashjs/getting-started) installs the package and makes our first request.
+
+<Accordions>
+<Accordion title="Sources">
+- Clients and their roles: zcash.js `README.md` and `docs/api/*.md`; `createZcashClient` in `src/index.ts`.
+- Versions: npm dist-tags for `@zcashlabs/zcash.js` (`next` → `1.0.0-rc.1`, `latest` → `0.1.3`); rc.2 changes in the repository's `CHANGELOG.md`.
+- Experimental status and unqualified deployments: zcash.js `README.md` and `docs/api/platforms.md`.
+</Accordion>
+</Accordions>

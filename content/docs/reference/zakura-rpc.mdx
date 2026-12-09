@@ -1,0 +1,358 @@
+---
+title: Zakura JSON-RPC
+description: Make your first call to a Zakura node, then look up every JSON-RPC method it registers and what lightwalletd relies on.
+---
+
+[Zakura](https://github.com/zakura-core/zakura) is a Zcash full node, forked from Zebra. You talk to it over JSON-RPC, and if you ever used `zcashd`, most of the method names and response shapes will look familiar. That's on purpose: Zakura models its interface on the `zcashd` methods that lightwalletd calls.
+
+What Zakura leaves out matters just as much. It's a validator with no wallet. There's no `z_sendmany`, no `getnewaddress`, and no way to import a key. Wallets build and sign transactions themselves, then hand Zakura the raw bytes.
+
+Let's start by making one call to a node. After that, this page lists all 43 methods Zakura registers, grouped by what they're for. For how a node fits together with lightwalletd and wallets, see [Nodes and light clients](/docs/learn/nodes-and-light-clients).
+
+<ZakuraListeners />
+
+## Your first RPC call
+
+### Turning RPC on
+
+A fresh Zakura node doesn't answer RPC at all. The server stays off until you tell it where to listen, in Zakura's TOML config:
+
+```toml title="zakurad.toml"
+[rpc]
+listen_addr = '127.0.0.1:8232'   # Testnet: '127.0.0.1:18232'
+cookie_dir = '/tmp/zakura-rpc'
+```
+
+We've bound it to `127.0.0.1`, so only programs on the same machine can reach it. That's the right place to start. We've also told Zakura where to put its cookie, which we'll need in a moment. Restart Zakura so it picks up the new config.
+
+### Finding the cookie
+
+Even on loopback, Zakura wants proof that you're allowed in. By default it uses cookie authentication: when the RPC server starts, it writes a fresh secret to a file called `.cookie` that only your user can read, and any client that can read that file can call the node. The file holds one line in the form `__cookie__:<secret>`. With our config it's at `/tmp/zakura-rpc/.cookie`. If you leave `cookie_dir` out, it goes in a `zakura` folder inside your cache directory: `~/.cache/zakura/.cookie` on Linux, or under `$XDG_CACHE_HOME` if that's set, and `~/Library/Caches/zakura/.cookie` on macOS.
+
+### Making the call
+
+Now we can ask the node something. Let's ask for its standard fee, because the answer is short. We send the cookie's contents as HTTP Basic credentials:
+
+```sh
+COOKIE=/tmp/zakura-rpc/.cookie   # rpc.cookie_dir + rpc.cookie_file_name
+curl -s -u "$(cat "$COOKIE")" \
+  -H 'Content-Type: application/json' \
+  -d '{"jsonrpc":"2.0","method":"getstandardfee","id":1}' \
+  http://127.0.0.1:8232
+```
+
+This is the response Zakura's own snapshot tests record for that method, shown inside the JSON-RPC envelope:
+
+```json
+{"jsonrpc":"2.0","id":1,"result":{"standard_fee":1000,"version":0}}
+```
+
+The node suggests 1,000 zatoshis per logical action. Note that this is Zakura's suggestion, not the fee a wallet should pay; [Networks and constants](/docs/reference/networks-and-constants#fees) explains the difference.
+
+Zakura also accepts `zcashd`-style `"jsonrpc":"1.0"` requests, so older clients keep working. Here's one more real response, the `result` of `z_gettreestate` for a test network's first block. Notice the `ironwood` tree sitting next to Sapling and Orchard:
+
+```json
+{
+  "hash": "05a60a92d99d85997cce3b87616c089f6124d7342af37106edc76126334a2c38",
+  "height": 0,
+  "time": 1477648033,
+  "sapling": { "commitments": {} },
+  "orchard": { "commitments": {} },
+  "ironwood": { "commitments": {} }
+}
+```
+
+## Configuring RPC
+
+That one line was enough to get started, but the `[rpc]` section has more settings. You can also set any config value through an environment variable with the `ZAKURA_` prefix and `__` between levels. Zakura's own example is `ZAKURA_NETWORK__MAX_CONNECTIONS_PER_IP=8`.
+
+| Key in `[rpc]` | Default | What it does |
+| --- | --- | --- |
+| `listen_addr` | unset, so RPC is off | The main JSON-RPC listener. Recommended: `127.0.0.1:8232` on Mainnet, `127.0.0.1:18232` on Testnet |
+| `enable_cookie_auth` | `true` | Requires the cookie on the main listener. With it on, every method is available |
+| `cookie_dir` | the OS cache directory plus `zakura` | Where the cookie file is written |
+| `cookie_file_name` | `.cookie` | The cookie file's name |
+| `allow_unauthenticated_admin` | `false` | With cookie auth off, also exposes the admin methods. Rejects any request with an `Origin` header, so web pages can't use it |
+| `admin_listen_addr` | unset | A second listener, loopback only, that always requires the cookie and exposes every method. Only valid when the main listener has `enable_cookie_auth = false` |
+| `indexer_listen_addr` | unset | A gRPC listener for indexers, not JSON-RPC. A non-loopback address requires mutual TLS in `[rpc.indexer_tls]` |
+| `tls` | unset | Optional TLS for the main listener, with `cert_file` and `key_file` |
+| `max_response_body_size` | 52,428,800, which is 50 MiB | The largest response the node will send |
+
+### Who can call what
+
+Every method belongs to one access class: Open, Admin or Test. Each listener decides which classes it lets through:
+
+| Listener | Methods available |
+| --- | --- |
+| Main listener, cookie auth on, the default | All. Test methods still work only on Regtest |
+| Main listener, cookie auth off, Mainnet or Testnet | Open methods only |
+| Main listener, cookie auth off, `allow_unauthenticated_admin = true` | Open and Admin |
+| Admin listener | All |
+| Any listener on Regtest | All, including the Test controls |
+
+The Open set covers chain queries, sending transactions, mining and everything lightwalletd needs. Think of it as defense in depth, not as protection for the open Internet. If you turn cookie auth off, keep that listener behind a firewall or on a private network.
+
+### Passing parameters
+
+Most clients send `params` as a positional array, in the order the tables below list them. Zakura also takes a named-parameter object. A name matches the registered Rust name as written, in snake case, or in lower camel case, so `block_hash` and `blockHash` both work but `blockhash` doesn't. A leading underscore is optional, so `allow_high_fees` matches `_allow_high_fees`.
+
+The names in the tables describe each positional value. For a named call, use the registered parameter name instead. For the address methods that's the wrapper, not the fields inside it: `getaddressutxos` and `getaddresstxids` take `request`, and `getaddressbalance` takes `address_strings`. A named `getaddressutxos` call looks like this:
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"getaddressutxos",
+ "params":{"request":{"addresses":["t3Vz22vK5z2LcKEdg16Yv4FFneEL1zg9ojd"],"chainInfo":true}}}
+```
+
+You might hope to generate a typed client from `rpc.discover`, which returns an OpenRPC document. It won't get you far. The document lists only the methods the listener you called exposes, and it describes parameters but uses a generic placeholder for most results. It also gives the wrong default for `getblockheader`'s `verbose`. Use the tables and the [response examples](#response-examples) on this page instead.
+
+## Methods
+
+In the Access column, Open means the method is in the unauthenticated set, Admin means it needs the cookie or `allow_unauthenticated_admin`, and Test means it's a Regtest control. "lwd" marks the methods that Zakura's source documents lightwalletd calling.
+
+### Chain state
+
+These tell you where the chain is: its tip, its upgrades, and how much value sits in each pool.
+
+| Method | Params | Returns | Access |
+| --- | --- | --- | --- |
+| `getinfo` | none | Version, build, protocol version, block count, connections. Only the fields lightwalletd needs | Open, lwd |
+| `getblockchaininfo` | none | Chain name, `main` or `test`, tip height and hash, `upgrades`, `valuePools` including `ironwood` and `lockbox`, `chainSupply` | Open, lwd |
+| `getblockcount` | none | Tip height | Open |
+| `getbestblockhash` | none | Tip hash | Open |
+| `getbestblockheightandhash` | none | Tip height and hash in one call. Zakura only | Open |
+| `getchaintips` | none | Live tips: the best chain, non-finalized forks, recently invalidated branches. Never `valid-headers` or `unknown` | Open |
+| `getdifficulty` | none | Difficulty as a multiple of the minimum | Open |
+| `getdeprecationinfo` | none | The end-of-support height for this release, `end_of_service`, Mainnet only. The node halts past it | Open |
+| `rpc.discover` | none | OpenRPC schema | Open |
+
+### Blocks and transactions
+
+These read blocks and transactions, and `sendrawtransaction` is how a wallet submits the transaction it built.
+
+| Method | Params | Returns | Access |
+| --- | --- | --- | --- |
+| `getblock` | `hash_or_height`, `verbosity`: 0 hex, 1 default, 2 with transactions | Block. With verbosity 2, transactions include `ironwood` when they have Ironwood data | Open, lwd |
+| `getblockheader` | `hash_or_height`, `verbose`, default true | A JSON header by default; a hex string with `verbose = false` | Open |
+| `getblockhash` | `index`; negative counts back from the tip, so -1 is the tip | Block hash | Open |
+| `getrawtransaction` | `txid`, `verbose`: 0 hex, otherwise JSON, optional `block_hash` | Transaction. Verbose output includes `ironwood` when present | Open |
+| `sendrawtransaction` | `raw_transaction_hex`, `_allow_high_fees`, accepted but ignored | The txid as a string, once the mempool accepts the transaction | Open, lwd |
+| `gettxout` | `txid`, `n`, `include_mempool`, default true | An unspent transparent output, or null | Open |
+| `getmempoolinfo` | none | `size`, `bytes`, `usage` | Open |
+| `getrawmempool` | `verbose`, default false | Mempool txids, or a JSON object | Open |
+
+A missing block returns error `-8` if you asked by height and `-5` if you asked by hash.
+
+### Addresses and UTXOs
+
+These are the old insight-explorer queries, and Zakura always serves them. They work for transparent addresses only. You can't ask a node for a shielded balance, because only someone holding the keys can find those notes.
+
+| Method | Params | Returns | Access |
+| --- | --- | --- | --- |
+| `getaddressbalance` | `{"addresses": [...]}` | `balance` and `received`, in zatoshis | Open, lwd |
+| `getaddresstxids` | `{"addresses": [...], "start", "end"}` with inclusive heights, or one address string | Txids touching the addresses | Open, lwd |
+| `getaddressutxos` | `{"addresses": [...], "chainInfo": bool}`, or one address string | By default an array of `{address, txid, outputIndex, script, satoshis, height}`. With `chainInfo: true`, an object `{utxos, hash, height}` | Open, lwd |
+| `validateaddress` | `address` | Validity and type for P2PKH, P2SH and TEX | Open |
+| `z_validateaddress` | `address` | Validity and type for P2PKH, P2SH, TEX, Sapling and unified addresses | Open |
+| `z_listunifiedreceivers` | `address`, a unified address | Its receivers, keyed by type: `sapling`, `p2pkh` and so on | Open |
+
+Give `getaddresstxids` a `start` and `end`, so its response can't grow without limit.
+
+### Shielded trees
+
+Wallets use these to build the witnesses they need to spend a note; [Notes and commitments](/docs/learn/notes-and-commitments) explains why.
+
+| Method | Params | Returns | Access |
+| --- | --- | --- | --- |
+| `z_gettreestate` | `hash_or_height`; a negative height counts back from the tip, so `"-1"` is the tip | The Sapling, Orchard and Ironwood note commitment tree states at that block. `ironwood` is empty before there is Ironwood data | Open, lwd |
+| `z_getsubtreesbyindex` | `pool`, one of `"sapling"`, `"orchard"` or `"ironwood"`, then `start_index`, optional `limit` | `{pool, start_index, subtrees: [{root, end_height}]}` for completed 2¹⁶-leaf subtrees. `subtrees` is empty while Zakura is still rebuilding that range | Open |
+
+### Fees
+
+| Method | Params | Returns | Access |
+| --- | --- | --- | --- |
+| `getstandardfee` | none | `standard_fee` per logical action in zatoshis, at least 1,000, and `version`, which is 0. Zakura only | Open |
+
+We met this one in our first call. It's Zakura's suggestion, not the ZIP 317 conventional fee, which is 5,000 zatoshis per logical action under the Active revisions.
+
+### Mining
+
+| Method | Params | Returns | Access |
+| --- | --- | --- | --- |
+| `getblocktemplate` | optional JSON request object | A block template. Long polling, proposals and work IDs are supported; server lists are not | Open |
+| `submitblock` | `hex_data`, optional `_parameters` with `{"workid"}` | Submission result | Open |
+| `submitsolution` | the solved header for a prepared candidate | Result. On `stale-work` or `candidate-mismatch`, retry with `submitblock`. Zakura only | Open |
+| `getmininginfo` | none | Mining state | Open |
+| `getnetworksolps` | `num_blocks`, default 120, then `height`, default the tip | Estimated network solutions per second | Open |
+| `getnetworkhashps` | same as `getnetworksolps` | A deprecated alias of `getnetworksolps` | Open |
+| `getblocksubsidy` | `height`, default the tip | `miner`, `founders`, `fundingstreams`, `lockboxtotal`, `totalblocksubsidy` for that height | Open |
+
+To receive the coinbase, set `[mining] miner_address`. In zcashd-compat mode, miners must use Zakura's `getblocktemplate`, because the sidecar doesn't offer one.
+
+### Network
+
+| Method | Params | Returns | Access |
+| --- | --- | --- | --- |
+| `getnetworkinfo` | none | P2P networking state | Open |
+| `getpeerinfo` | none | One entry per connected peer | Open |
+| `ping` | none | Null. Queues a ping to every peer; the times show up in `getpeerinfo` | Open |
+| `getminermeshinfo` | none | The node's view of the miner mesh: gateways, held connection slots, v2 peers. Zakura only | Admin |
+
+### Admin and Regtest controls
+
+| Method | Params | Returns | Access |
+| --- | --- | --- | --- |
+| `invalidateblock` | `block_hash` | Null. Marks a non-finalized block invalid | Admin |
+| `reconsiderblock` | `block_hash` | The hashes reconsidered | Admin |
+| `preciousblock` | `block_hash` | Null. Prefers this tip among tips with equal work. Local only, and forgotten on restart | Admin |
+| `generate` | `num_blocks` | Hashes of the mined blocks. Regtest only | Test |
+| `stop` | none | Stops `zakurad`. Regtest only, and not on Windows | Test |
+| `addnode` | `addr`, `command`; only `"add"` works | Null | Test |
+
+Some responses mention post-quantum addresses, `pqvin`, `pqvout` and v7 transactions. Those come from Zakura's support for the draft NU8 upgrade, and they appear only for such transactions. On Mainnet today you can ignore them.
+
+## Response examples
+
+A few methods change the shape of their result depending on a parameter, and that's where client code tends to break. The examples below show those shapes. Open the one you need.
+
+<Accordions>
+<Accordion title="getblockheader, default: a JSON object">
+With `params: ["1"]`, `verbose` defaults to true and you get an object. This is Zakura's snapshot fixture `get_block_header_height_verbose@mainnet_10.snap`, from its test chain with Mainnet parameters; the `solution` is trimmed.
+
+```json
+{
+  "hash": "0007bc227e1c57a4a70e237cad00e7b7ce565155ab49166bc57397a26d339283",
+  "confirmations": 10,
+  "height": 1,
+  "version": 4,
+  "merkleroot": "851bf6fbf7a976327817c738c489d7fa657752445430922d94c983c0b9ed4609",
+  "blockcommitments": "0000000000000000000000000000000000000000000000000000000000000000",
+  "finalsaplingroot": "0000000000000000000000000000000000000000000000000000000000000000",
+  "time": 1477671596,
+  "nonce": "9057977ea6d4ae867decc96359fcf2db8cdebcbfb3bd549de4f21f16cfe83475",
+  "solution": "002b2ee0d2f5…",
+  "bits": "1f07ffff",
+  "difficulty": 1.0,
+  "previousblockhash": "00040fe8ec8471911baa1db1266ea15dd06b4a8a5c453883c000b031973dce08",
+  "nextblockhash": "0002a26c902619fc964443264feb16f1e3e2d71322fc53dcb81cc5d797e273ed"
+}
+```
+</Accordion>
+<Accordion title="getblockheader with verbose = false: a hex string">
+With `params: ["1", false]` you get a single hex string. From `get_block_header_height@mainnet_10.snap`, trimmed:
+
+```json
+"0400000008ce3d9731b000c08338455c8a4a6bd05da16e26b11daa1b917184ece80f04000946edb9c083c9942d92305444527765fad789c438c7177…"
+```
+</Accordion>
+<Accordion title="getaddressutxos, default: an array">
+With `params: [{"addresses": ["t3Vz22vK5z2LcKEdg16Yv4FFneEL1zg9ojd"]}]` you get an array. This is the first entry of `get_address_utxos@mainnet_10.snap`:
+
+```json
+[
+  {
+    "address": "t3Vz22vK5z2LcKEdg16Yv4FFneEL1zg9ojd",
+    "txid": "851bf6fbf7a976327817c738c489d7fa657752445430922d94c983c0b9ed4609",
+    "outputIndex": 1,
+    "script": "a9147d46a730d31f97b1930d3368a967c309bd4d136a87",
+    "satoshis": 12500,
+    "height": 1
+  }
+]
+```
+</Accordion>
+<Accordion title="getaddressutxos with chainInfo: an object">
+With `"chainInfo": true`, the same entries move into an object that also gives the tip the query was answered at. This example is illustrative, not a fixture. The field names come from `GetAddressUtxosResponseObject`, and the `hash` is a placeholder.
+
+```json
+{
+  "utxos": [
+    {
+      "address": "t3Vz22vK5z2LcKEdg16Yv4FFneEL1zg9ojd",
+      "txid": "851bf6fbf7a976327817c738c489d7fa657752445430922d94c983c0b9ed4609",
+      "outputIndex": 1,
+      "script": "a9147d46a730d31f97b1930d3368a967c309bd4d136a87",
+      "satoshis": 12500,
+      "height": 1
+    }
+  ],
+  "hash": "0000000000000000000000000000000000000000000000000000000000000000",
+  "height": 10
+}
+```
+</Accordion>
+<Accordion title="z_getsubtreesbyindex for Ironwood">
+With `params: ["ironwood", 0]`, the pool name comes back as the value of `pool`, not as a key. This is synthetic data from Zakura's serialization test, so it shows the shape only; its height is from before Ironwood existed.
+
+```json
+{
+  "pool": "ironwood",
+  "start_index": 0,
+  "subtrees": [
+    {
+      "root": "d4e323b3ae0cabfb6be4087fec8c66d9a9bbfc354bf1d9588b6620448182063b",
+      "end_height": 1707429
+    }
+  ]
+}
+```
+</Accordion>
+</Accordions>
+
+## What lightwalletd needs
+
+lightwalletd follows the node over JSON-RPC and serves compact blocks to wallets over gRPC. Zakura's source documents these as the calls it makes: `getinfo`, `getblockchaininfo`, `getblock` with verbosity 1 during initial sync, `sendrawtransaction`, `z_gettreestate`, `getaddressbalance`, `getaddresstxids` in object form, and `getaddressutxos` in multi-address form. They're all in the Open set, so a lightwalletd on the same private network can use a listener without cookie auth.
+
+## The indexer gRPC API
+
+Setting `indexer_listen_addr` opens a separate gRPC service for indexers. It isn't JSON-RPC. It streams changes to the chain tip, to the non-finalized state and to the mempool, and it serves blocks, transactions and ranges of blocks. Its schema is `crates/zakura-rpc/proto/indexer.proto` in the Zakura repository.
+
+## zcashd-compat mode
+
+Some integrations, usually exchanges, still depend on `zcashd`'s wallet RPCs and can't change overnight. For them, Zakura can run in front of a patched `zcashd` that acts as a P2P sidecar:
+
+```sh
+zakurad start --zcashd-compat
+```
+
+Zakura faces the network and enforces consensus. The sidecar makes one outbound P2P connection, to Zakura, and accepts no inbound P2P connections. Its local wallet RPC stays available, and so does ZMQ if you configured it, so your systems keep calling them as before.
+
+There are two ways to run it. In the default, externally managed mode, that command starts only the Zakura side, and you start the patched `zcashd` yourself, pinned to Zakura with `connect=<zakura-host>:8233` and `listen=0`. In supervised mode, you set `[zcashd_compat] manage_zcashd = true`, and the same command also starts and supervises the sidecar. Zakura either downloads it, with `zcashd_source = "embedded"` on Linux x86_64 only, or runs the one at `zcashd_path`, and it passes the pinning arguments itself.
+
+The sidecar has to be the patched build from [valargroup/zcashd](https://github.com/valargroup/zcashd). Zakura pins v1.3.1, which schedules Mainnet NU7 at 3,543,405; v1.2.0 leaves NU7 unscheduled. Zakura itself must keep the legacy P2P stack, with `network.p2p_stack` set to `"legacy"` or `"dual"`. The full instructions are in Zakura's [zcashd-compat guide](https://github.com/zakura-core/zakura/blob/main/docs/zcashd-compat.md).
+
+Here's how the work is split:
+
+| Kept by the sidecar `zcashd` | Moved to Zakura | Refused |
+| --- | --- | --- |
+| Wallet RPCs for transparent and Sapling, `z_sendmany` and the rest | Public P2P, peer discovery, DNS seeding | `getblocktemplate`, `submitblock`, `getgenerate`, `setgenerate`, `generate`, with `-32601` Method not found |
+| Local block files, chainstate, indexes | Block and transaction relay | Any Ironwood operation, permanently, with `-8` |
+| ZMQ notifications | Block templates for miners | Any Orchard operation once NU6.3 is active, including spending existing Orchard notes, with `-8` |
+| `getmininginfo`, `getnetworksolps`, `getblocksubsidy`, `prioritisetransaction` | | `addnode`, which isn't registered |
+
+The `-8` error reads:
+
+```text
+zcashd does not support the Ironwood pool, and Orchard payments (including
+spends of existing Orchard notes) are unsupported from NU6.3. Use transparent
+or Sapling funds with zcashd, or a Z3-stack wallet for shielded payments.
+```
+
+One more tip: call `getchaintips` on Zakura, not on the sidecar. `zcashd` scans its whole block index to answer it, and blocks its other RPCs, wallet calls included, while it does. Compat mode is a bridge while you move your wallet flows off `zcashd`, and [Migrating from zcashd](/docs/reference/migrating-from-zcashd) walks through that move.
+
+## Summary
+
+To talk to Zakura, give `[rpc]` a `listen_addr`, keep it on loopback with cookie auth on, and send the cookie as HTTP Basic credentials. Only loosen that when the listener sits on a private network you control. The node answers chain questions and accepts raw transactions, but it holds no keys, so build and sign with a wallet SDK and submit with `sendrawtransaction`.
+
+Ironwood shows up in a handful of places: an `ironwood` value pool in `getblockchaininfo`, an `ironwood` tree in `z_gettreestate`, `"ironwood"` as a `pool` value in `z_getsubtreesbyindex`, and an `ironwood` field in verbose transactions that have Ironwood data. And when a parameter changes a result's shape, as with `getblockheader` and `getaddressutxos`, pass it explicitly rather than trusting a default or `rpc.discover`.
+
+Next, the ZIPs behind these rules: [ZIP index](/docs/reference/zips).
+
+<Accordions>
+<Accordion title="Sources">
+- Method list, access classes and parameter matching: Zakura commit `bc77ed7` (8 December 2026), `crates/zakura-rpc/src/methods.rs` and `src/server/jsonrpc.rs`.
+- Config keys and defaults: `crates/zakura-rpc/src/config/rpc.rs`. Cookie format: `src/server/cookie.rs`.
+- Responses: the snapshot tests under `crates/zakura-rpc/src/methods/tests/snapshots/` and `tests/serialization_tests.rs`. Where Zakura's doc comments and its handler disagree, as with the `getblockheader` default, this page follows the handler.
+- Compat mode: Zakura's `docs/zcashd-compat.md`.
+- If your installed release behaves differently, check its version first.
+</Accordion>
+</Accordions>

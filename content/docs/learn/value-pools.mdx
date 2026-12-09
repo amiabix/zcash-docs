@@ -1,0 +1,82 @@
+---
+title: Value pools
+description: Where ZEC lives, which pools accept new funds today, and what crossing between them reveals.
+---
+
+Before Alice pays anyone, her 3 ZEC has to be somewhere. On Zcash, every unit of value sits in exactly one chain value pool. The smallest unit is the zatoshi, and 1 ZEC is 100,000,000 zatoshis.
+
+Pools decide where a payment is allowed to go, and moving value between them is the main way a Zcash payment gives information away. In this chapter we'll meet the pools and the one number every transaction publishes about each of them.
+
+## Five pools
+
+As a payment developer you'll meet five pools. The transparent pool works like Bitcoin: value is held in unspent transaction outputs, or UTXOs, each locked by a public script that's usually shown as an address, and anyone can see every amount.
+
+The other four are shielded. They hold notes, private records of value that we'll look at in the next chapter. Ironwood is the newest, and it's where new shielded value should go. Sapling is still open. Orchard is closed to new value, so funds can only leave it. Sprout, the original shielded pool, is frozen, and its funds can't be spent at all.
+
+Orchard and Ironwood are two pools built on the same design, called the Orchard protocol. They share keys, address format and circuit. What they don't share is state: each has its own commitment tree, its own nullifier set, and its own balance. Ironwood exists because a soundness flaw was found in Orchard, and the last chapter, [Network upgrades](/docs/learn/network-upgrades), tells that story.
+
+Alice's note is in Ironwood. Bob's 1 ZEC will land in Ironwood, and so will her change. So for her payment, only one pool is involved.
+
+## Two kinds of balance
+
+Each transaction says how it changes each shielded pool. Two numbers with similar names are involved, and they move in opposite directions.
+
+A transaction's value balance for a pool is the value it spends from that pool minus the value it creates in that pool. Sapling, Orchard and Ironwood each publish it in a field, such as `valueBalanceIronwood`. A positive value balance means value leaves the pool. A negative one means value enters it.
+
+A pool's balance is the total value held in the pool. Every transaction's value balance moves it the other way: a transaction with a negative value balance puts value in, so the pool's balance goes up.
+
+Now let's work out Alice's number. She starts with 3 ZEC in Ironwood. Bob's note and her change put 2.9999 ZEC back. The remaining 0.0001 ZEC leaves the pool as the fee, so her transaction shows a positive value balance of +0.0001 ZEC. That's the only amount a chain reader can calculate from it.
+
+## The turnstile
+
+Shielded pools hide what's inside them, so how does anyone know a pool hasn't been filled with money that was never put in? Every node tracks each pool's balance from the published value balances. A block is invalid if any pool's balance would go below zero, or if the total of all of them would go above `MAX_MONEY`, which is 21 million ZEC. This rule is called the turnstile. It means nobody can take more out of a pool than was publicly put in. If a flaw ever let someone create value inside a shielded pool, they still couldn't withdraw more than the pool's public balance.
+
+What the turnstile can't do is prove that every note inside that total was created honestly. It bounds the pool, not the notes. That gap is why, after the Orchard flaw was found, Zcash opened a fresh pool whose balance started at zero rather than relying on Orchard's turnstile alone.
+
+Here's how value balances look for four common transactions, each paying the same 0.0001 ZEC fee.
+
+<Turnstile />
+
+When Alice pays Bob, the only public figure is the fee. When someone shields 5 ZEC, unshields 1 ZEC, or moves 2 ZEC from Orchard to Ironwood, the figure is close to the amount that moved. Each transaction publishes one net figure per pool. With several recipients and change it's a sum rather than an itemized list, but it's still public.
+
+## Where a payment can go
+
+So where can Alice send value today? Into Ironwood, which is where shielded payments should land. Ironwood has no address type of its own: a payment to the Orchard receiver of an address goes into Ironwood, for reasons we'll see in [Keys and addresses](/docs/learn/keys-and-addresses#ironwood-uses-orchard-keys). Into Sapling, which still accepts new value. And into the transparent pool, which is always allowed and always public.
+
+Not into Orchard. Since NU6.3, consensus forbids any transaction from adding value to the Orchard pool, forbids Orchard outputs in coinbase transactions, and requires each Orchard Action to send its output to the same receiver as the note it spends. Value can still leave Orchard, though. An Orchard note can fund a payment whose output lands in Ironwood or the transparent pool. It just can't fund a new Orchard note for anyone else.
+
+Wallets restored from an old seed often hold Orchard notes from before NU6.3, and not every SDK can spend them.
+
+<Callout title="A restored balance isn't always spendable">
+  [zcash.js](/docs/tools), for example, counts restored Orchard funds in the total balance and in a separate "unsupported legacy" figure, but it can't spend or migrate them. Show users the spendable figure, and tell them where the rest can be moved.
+</Callout>
+
+<Accordions>
+<Accordion title="Going further: consensus rules and wallet rules for Orchard">
+The same-receiver rule is consensus: an Orchard Action whose output goes to a different receiver than its input is invalid. A draft wallet rule, ZIP 326, adds more on top. A wallet sending to an external Orchard-protocol receiver, meaning an address someone hands out to be paid, must put the funds in Ironwood, and must not send to any external receiver in the Orchard pool, even one of its own. A wallet may still create an Orchard output to its own internal receiver, for change or to prepare a migration. Nodes can't check that rule, because the owner of a spending key can always build such a transaction.
+</Accordion>
+<Accordion title="Going further: will Sapling close?">
+Coinbase outputs may still pay into Sapling, and wallets may still send to Sapling receivers. ZIP 219 would stop new value entering Sapling from NU8, but both ZIP 219 and NU8 are drafts.
+</Accordion>
+<Accordion title="Going further: what the turnstile counts">
+The turnstile covers the transparent, Sprout, Sapling, Orchard and Ironwood pools, plus a deferred development fund that you never pay into directly. Transparent amounts are public anyway, so there's no transparent value-balance field; the transparent figures in the diagram are derived from inputs and outputs. Sprout transfers published their public amounts in their own fields rather than a single value balance.
+</Accordion>
+</Accordions>
+
+## Summary
+
+Every zatoshi lives in one pool. Shielded payments go into Ironwood, Sapling still accepts value, Orchard only lets value out, and Sprout is frozen. Each transaction publishes one net figure per shielded pool it touches, and the turnstile uses those figures to stop any pool paying out more than it took in. For a payment inside one pool, like Alice's, the only amount a chain reader can calculate is the fee.
+
+Next, let's look inside Ironwood at how it records Alice's note without showing it: [Notes and commitments](/docs/learn/notes-and-commitments).
+
+<Accordions>
+<Accordion title="Sources">
+- Turnstile and `MAX_MONEY`: [ZIP 209](https://zips.z.cash/zip-0209).
+- Ironwood, its separate state and its value balance: [ZIP 229](https://zips.z.cash/zip-0229).
+- Closing Orchard to new value and coinbase: [ZIP 258](https://zips.z.cash/zip-0258). Same-receiver Actions: [ZIP 2006](https://zips.z.cash/zip-2006).
+- Wallet sending rules: [ZIP 326](https://zips.z.cash/zip-0326) (Draft).
+- Fee removal after NU7: [ZIP 235](https://zips.z.cash/zip-0235).
+- Sapling coinbase: [ZIP 213](https://zips.z.cash/zip-0213). Closing Sapling: [ZIP 219](https://zips.z.cash/zip-0219) and [ZIP 280](https://zips.z.cash/zip-0280) (Drafts).
+- zcash.js legacy balances: `zcashjs/docs/api/accounts-signers.md`.
+</Accordion>
+</Accordions>

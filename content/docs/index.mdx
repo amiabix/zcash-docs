@@ -1,17 +1,31 @@
 ---
-title: Hello World
-description: Your first document
+title: Zcash developer docs
+description: Learn how Zcash works, then build private payments with it.
 ---
 
-import { RocketIcon } from 'lucide-react';
+Zcash is money that can keep a secret. Like Bitcoin, it's a public blockchain that anyone can check. Unlike Bitcoin, a payment can be shielded, so the chain proves it was valid without revealing who paid whom or how much.
 
-export const frontmatter = { icon: <RocketIcon /> };
+That one difference changes how you build. A wallet can't ask a server for its balance; it has to find its own money by scanning the chain with its keys. A shielded address can't be looked up to see its history. These docs explain why, and then show you how to build with it.
 
-Welcome to the docs! You can start writing documents in `/content/docs`.
+<DocsMap />
 
-## What is Next?
+The docs are in four parts. Learn explains how Zcash works, following a single payment from Alice to Bob, and it's worth reading once from start to finish. Build takes you through real projects: your first payment, a shop, an exchange, a node. Tools covers the two things you'll build with every day. Reference is for looking things up.
 
 <Cards>
-  <Card title="Learn more about Next.js" href="https://nextjs.org/docs" />
-  <Card title="Learn more about Fumadocs" href="https://fumadocs.dev" />
+  <Card title="Start learning" href="/docs/learn">
+    How Zcash works, one chapter at a time.
+  </Card>
+  <Card title="Make your first payment" href="/docs/build/first-payment">
+    A small program where Alice pays Bob, on a chain on your own machine.
+  </Card>
+  <Card title="Thus Spoke Zakura" href="/docs/tools/thus-spoke-zakura">
+    A private test chain with funded accounts, in one command.
+  </Card>
+  <Card title="zcash.js" href="/docs/tools/zcashjs">
+    A TypeScript SDK for reading the chain and running wallets.
+  </Card>
 </Cards>
+
+## If you've built on Zcash before
+
+If your integration still sends payments through `zcashd`, start with [Migrating from zcashd](/docs/reference/migrating-from-zcashd), because `zcashd` doesn't follow the chain past the NU6.3 upgrade. If you already use a wallet SDK, check which pools it can spend from before you show a restored balance to a user: funds in the closed Orchard pool may not be spendable. [Network upgrades](/docs/learn/network-upgrades) explains what changed and why.

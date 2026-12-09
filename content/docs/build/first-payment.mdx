@@ -1,0 +1,340 @@
+---
+title: Your first shielded payment
+description: Build a small program that makes Alice pay Bob 1 ZEC on a local chain, one step at a time.
+---
+
+In the Learn section, we followed Alice as she paid Bob 1 ZEC from a 3 ZEC note. Now we'll make that payment happen. We'll write one small TypeScript program, a piece at a time, and run it against a private chain on our own machine.
+
+By the end, Bob will have 1 ZEC, Alice will have 1.9999 ZEC in change, and nobody watching the chain will know either fact. Along the way we'll meet most of what a real wallet does: describing the network, syncing, creating accounts, proposing a payment, sending it, and waiting for it to confirm.
+
+## Setting up
+
+We need two things: the zcash.js SDK, and Thus Spoke Zakura to run a throwaway chain. If you haven't installed Thus Spoke Zakura yet, [Set up a local chain](/docs/build/local-chain) walks through it. You'll also need Node.js 24.22.1 or a later 24.x release. The SDK also supports 22.23.4 and later 22.x releases, and 26.12.1 and later.
+
+Make a new project and install the SDK:
+
+```bash
+mkdir first-payment && cd first-payment
+npm init -y && npm pkg set type=module
+npm install @zcashlabs/zcash.js@1.0.0-rc.1
+```
+
+We'll put all our code in one file, `first-payment.mts`.
+
+<FirstPaymentSequence />
+
+The picture shows who talks to whom. Our program talks to zcash.js, which holds the keys and builds transactions. zcash.js only ever talks to lightwalletd. A test helper stands in for the rest of the world: it starts the chain, pays Alice from a faucet, and mines blocks when we ask.
+
+## Starting a chain
+
+Let's start with a chain to work on. If you followed the last chapter, you already have one running in a terminal. This program starts a fresh one of its own, so that Alice and Bob begin in the same state every time it runs. You can stop the earlier one now, or see "Using a chain you started yourself" at the end of this page. Listing 1 asks the test helper for a fresh chain and tells zcash.js what it looks like.
+
+```ts title="Listing 1: first-payment.mts"
+import {
+  blockHash, createWalletClient, defineNetwork, encodeNetworkParameters, formatZec, parseZec,
+} from '@zcashlabs/zcash.js';
+import type { MemorySigner, SignerBinding } from '@zcashlabs/zcash.js';
+import { withTestTHS } from '@zcashlabs/zcash.js/testing';
+
+await withTestTHS(async ths => {
+  const config = ths.config();
+  const network = await defineNetwork({
+    identity: config.instance,
+    genesisHash: blockHash(config.genesisHash),
+    ...encodeNetworkParameters({
+      encoding: 'regtest',
+      Overwinter: 1, Sapling: 1, Blossom: 1, Heartwood: 1, Canopy: 1,
+      Nu5: 1, Nu6: 1, Nu6_1: 1, Nu6_2: 1, Nu6_3: 1, Nu7: 1,
+    }),
+  });
+
+  // The rest of the program goes here.
+});
+```
+
+`withTestTHS` starts a new chain, runs our function, and shuts the chain down when we're done, even if something throws. Nothing we do here can touch real money.
+
+The interesting part is `defineNetwork`. Mainnet and Testnet are built into zcash.js, but a private chain isn't, so we describe it ourselves: its first block, and the height at which each [network upgrade](/docs/learn/network-upgrades) switched on. Here they all switch on at height 1. This matters more than it looks. zcash.js uses the upgrade schedule to decide which rules every transaction must follow, and if our description disagreed with the node, every payment we made would be rejected.
+
+## Opening a wallet
+
+Next we need somewhere to keep keys and notes. Replace the comment in Listing 1 with Listing 2.
+
+```ts title="Listing 2"
+  const wallet = await createWalletClient(config.lightwalletd, {
+    network, storage: { kind: 'memory' }, transportOptions: { timeoutMs: 15_000 },
+  });
+  let signer: MemorySigner | undefined;
+  let binding: SignerBinding | undefined;
+  const sync = async () => {
+    const status = await wallet.sync();
+    if (!status.targetReached) throw new Error('Sync stopped before the tip');
+  };
+```
+
+A wallet is a small local database. We've asked for `memory` storage, so it vanishes when the program ends. That's exactly what we want for an experiment, and exactly what we don't want in a real app.
+
+We also wrote a tiny `sync` helper. Syncing is how a wallet finds its money: it downloads every new block and tries to decrypt each output with its keys, as described in [How a wallet syncs](/docs/learn/nodes-and-light-clients#how-a-wallet-syncs). A sync can finish early, for example if the server drops the connection, so our helper refuses to carry on unless the wallet really reached the tip. We'll call it a lot.
+
+## Meeting Alice and Bob
+
+Now for our two people. Add Listing 3 after the `sync` helper.
+
+```ts title="Listing 3"
+  // Public BIP39 test phrases. Never use them outside a test chain.
+  const ALICE_PHRASE = 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about';
+  const BOB_PHRASE = 'legal winner thank year wave sausage worth useful legal winner thank yellow';
+  const bytes = (phrase: string) => new TextEncoder().encode(phrase);
+
+  try {
+    await sync();
+    const alice = await wallet.accounts.create({ mnemonic: bytes(ALICE_PHRASE), name: 'Alice' });
+    const bob = await wallet.accounts.create({ mnemonic: bytes(BOB_PHRASE), name: 'Bob' });
+    signer = alice.signer;
+    binding = await wallet.accounts.attachSigner({ accountId: alice.account.id, signer });
+    if (binding.state !== 'ready') throw new Error('Alice cannot sign yet');
+    await bob.signer.dispose();
+
+    // More code goes here.
+  } finally {
+    try { await binding?.dispose(); }
+    finally {
+      try { await wallet.close(); }
+      finally { await signer?.dispose(); }
+    }
+  }
+```
+
+Each person gets an [account](/docs/learn/keys-and-addresses#from-seed-to-account) made from a seed phrase. In real life Alice and Bob would each have their own app. Here, to keep things small, one wallet holds both.
+
+Why do we sync before creating the accounts? A new account needs a birthday: the height to start scanning from. zcash.js uses the height of the wallet's last sync, because a brand-new account can't have received anything before it existed. With no sync yet, there's no birthday, and `create` fails.
+
+Notice that an account on its own can't spend anything. `create` hands back a separate signer, and only Alice's signer gets attached, because only Alice is going to pay. Bob can still receive money and see his balance without one, so we throw his signer away. The `finally` block at the bottom makes sure we close everything we opened, in reverse order.
+
+## Giving Alice some money
+
+Alice can't pay Bob until she has something to pay with. Replace the "More code goes here" comment with Listing 4.
+
+```ts title="Listing 4"
+    const request = { format: 'unified', transparent: 'omit', sapling: 'omit', ironwood: 'require' } as const;
+    const aliceAddress = await wallet.addresses.next({ accountId: alice.account.id, request });
+    const bobAddress = await wallet.addresses.next({ accountId: bob.account.id, request });
+
+    const funding = await ths.fundAddress(aliceAddress.address, parseZec('3'));
+    console.log('funding txid', funding.txid);
+    await ths.produceBlock(4);
+    await sync();
+    const before = await wallet.getBalance({ accountId: alice.account.id });
+    console.log('Alice spendable', formatZec(before.amounts?.ironwood.spendable ?? 0n));
+```
+
+First we give each person an address. The `request` asks for a [unified address](/docs/learn/keys-and-addresses#unified-addresses) that can only receive into the Ironwood pool. Leaving out the transparent part means nobody can pay these addresses in public by mistake.
+
+Then the faucet sends Alice 3 ZEC, which arrives as a single [note](/docs/learn/notes-and-commitments). We write the amount as the string `'3'` and let `parseZec` turn it into an exact number of zatoshis. Money should never pass through floating-point numbers.
+
+The faucet doesn't mine, so we mine four blocks ourselves and sync again. Why four? A freshly received note isn't spendable straight away. By default zcash.js waits for three confirmations, and a spend also needs a commitment tree root from a few blocks back. In the SDK's own tests, a new note becomes spendable at its fourth confirmation. If you try it with fewer blocks, you'll see the 3 ZEC in Alice's total but not yet in her spendable balance.
+
+When this part runs, it prints the funding transaction ID and then:
+
+```text
+Alice spendable 3
+```
+
+## Planning the payment
+
+Now the payment itself. A wallet never sends money in one step. First it makes a plan, called a proposal, so the user can see exactly what will happen. Add Listing 5.
+
+```ts title="Listing 5"
+    const proposal = await wallet.propose({
+      accountId: alice.account.id,
+      to: bobAddress.address,
+      amount: parseZec('1'),
+      memo: { text: 'Thanks!' },
+      idempotencyKey: 'alice-pays-bob-1',
+    });
+    console.log('fee', formatZec(proposal.totalFee));
+    for (const step of proposal.steps) {
+      for (const output of step.outputs) {
+        console.log(step.index, output.kind, output.pool, formatZec(output.amount));
+      }
+    }
+```
+
+The proposal lists which notes Alice will spend, which new notes she'll create, and the fee. A real wallet would show this to Alice and wait for her to say yes. We just print it:
+
+```text
+fee 0.0001
+0 payment ironwood 1
+0 change ironwood 1.9999
+```
+
+That's the payment we drew in [Transactions](/docs/learn/transactions#alices-payment-assembled). Alice spends one note and creates two: 1 ZEC for Bob and 1.9999 ZEC back to herself. In Ironwood, one spend and two outputs take two Actions, and at 5,000 zatoshis each that's a 0.0001 ZEC fee.
+
+The `idempotencyKey` deserves a word. It's a name for this payment. If we asked the same wallet to propose it again with the same key, zcash.js would find the payment it had already started instead of planning a second one. That only works while the wallet's database survives, though. Ours lives in memory and disappears when the program exits, so a real app keeps its wallet on disk and reopens that same wallet after a crash. Every payment you intend to make once should get its own key.
+
+## Sending it
+
+Alice has seen the plan and is happy with it. Add Listing 6 to send it.
+
+```ts title="Listing 6"
+    const pending = await wallet.send({ proposal });
+    const sent = await pending.snapshot();
+    console.log('payment txid', sent.steps[0]?.txid);
+
+    await ths.produceBlock(3);
+    await sync();
+    await pending.wait({ confirmations: 3, timeoutMs: 60_000 });
+```
+
+`send` carries out exactly the proposal we reviewed. zcash.js builds the transaction, proves it, has Alice's signer sign it, and hands it to lightwalletd. Spending Alice's note reveals its [nullifier](/docs/learn/nullifiers), so that 3 ZEC note can never be spent again.
+
+When `send` returns, the payment has been submitted, not confirmed. So we mine three blocks, sync, and wait for three confirmations. Notice the `sync()` before `wait`. Waiting only watches what the wallet already knows; it doesn't fetch new blocks. In a long-running app, you'd keep syncing in the background instead.
+
+## Checking the result
+
+Finally, let's see where the money ended up. Add Listing 7.
+
+```ts title="Listing 7"
+    for (const account of [alice.account, bob.account]) {
+      const { amounts } = await wallet.getBalance({ accountId: account.id });
+      console.log(account.name, 'total', formatZec(amounts?.total ?? 0n));
+    }
+```
+
+It should print:
+
+```text
+Alice total 1.9999
+Bob total 1
+```
+
+Bob's wallet found his 1 ZEC by trying to decrypt every new output with his key. The "Thanks!" memo travelled inside the same encrypted note. Anyone else looking at the chain saw two Actions and a 0.0001 ZEC fee, and nothing about who paid whom or how much.
+
+## Running it
+
+Run the program with:
+
+```bash
+node first-payment.mts
+```
+
+Node 24 runs the file directly. On Node 22, compile it with `tsc` first.
+
+<Accordions>
+<Accordion title="The whole program">
+
+```ts title="first-payment.mts"
+import {
+  blockHash, createWalletClient, defineNetwork, encodeNetworkParameters, formatZec, parseZec,
+} from '@zcashlabs/zcash.js';
+import type { MemorySigner, SignerBinding } from '@zcashlabs/zcash.js';
+import { withTestTHS } from '@zcashlabs/zcash.js/testing';
+
+await withTestTHS(async ths => {
+  const config = ths.config();
+  const network = await defineNetwork({
+    identity: config.instance,
+    genesisHash: blockHash(config.genesisHash),
+    ...encodeNetworkParameters({
+      encoding: 'regtest',
+      Overwinter: 1, Sapling: 1, Blossom: 1, Heartwood: 1, Canopy: 1,
+      Nu5: 1, Nu6: 1, Nu6_1: 1, Nu6_2: 1, Nu6_3: 1, Nu7: 1,
+    }),
+  });
+
+  const wallet = await createWalletClient(config.lightwalletd, {
+    network, storage: { kind: 'memory' }, transportOptions: { timeoutMs: 15_000 },
+  });
+  let signer: MemorySigner | undefined;
+  let binding: SignerBinding | undefined;
+  const sync = async () => {
+    const status = await wallet.sync();
+    if (!status.targetReached) throw new Error('Sync stopped before the tip');
+  };
+
+  // Public BIP39 test phrases. Never use them outside a test chain.
+  const ALICE_PHRASE = 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about';
+  const BOB_PHRASE = 'legal winner thank year wave sausage worth useful legal winner thank yellow';
+  const bytes = (phrase: string) => new TextEncoder().encode(phrase);
+
+  try {
+    await sync();
+    const alice = await wallet.accounts.create({ mnemonic: bytes(ALICE_PHRASE), name: 'Alice' });
+    const bob = await wallet.accounts.create({ mnemonic: bytes(BOB_PHRASE), name: 'Bob' });
+    signer = alice.signer;
+    binding = await wallet.accounts.attachSigner({ accountId: alice.account.id, signer });
+    if (binding.state !== 'ready') throw new Error('Alice cannot sign yet');
+    await bob.signer.dispose();
+
+    const request = { format: 'unified', transparent: 'omit', sapling: 'omit', ironwood: 'require' } as const;
+    const aliceAddress = await wallet.addresses.next({ accountId: alice.account.id, request });
+    const bobAddress = await wallet.addresses.next({ accountId: bob.account.id, request });
+
+    const funding = await ths.fundAddress(aliceAddress.address, parseZec('3'));
+    console.log('funding txid', funding.txid);
+    await ths.produceBlock(4);
+    await sync();
+    const before = await wallet.getBalance({ accountId: alice.account.id });
+    console.log('Alice spendable', formatZec(before.amounts?.ironwood.spendable ?? 0n));
+
+    const proposal = await wallet.propose({
+      accountId: alice.account.id,
+      to: bobAddress.address,
+      amount: parseZec('1'),
+      memo: { text: 'Thanks!' },
+      idempotencyKey: 'alice-pays-bob-1',
+    });
+    console.log('fee', formatZec(proposal.totalFee));
+    for (const step of proposal.steps) {
+      for (const output of step.outputs) {
+        console.log(step.index, output.kind, output.pool, formatZec(output.amount));
+      }
+    }
+
+    const pending = await wallet.send({ proposal });
+    const sent = await pending.snapshot();
+    console.log('payment txid', sent.steps[0]?.txid);
+
+    await ths.produceBlock(3);
+    await sync();
+    await pending.wait({ confirmations: 3, timeoutMs: 60_000 });
+
+    for (const account of [alice.account, bob.account]) {
+      const { amounts } = await wallet.getBalance({ accountId: account.id });
+      console.log(account.name, 'total', formatZec(amounts?.total ?? 0n));
+    }
+  } finally {
+    try { await binding?.dispose(); }
+    finally {
+      try { await wallet.close(); }
+      finally { await signer?.dispose(); }
+    }
+  }
+});
+```
+
+</Accordion>
+<Accordion title="Using a chain you started yourself">
+The test helper starts and stops its own chain. To use one you started with `ths start --no-auto-mine` instead, read the lightwalletd address from `ths endpoints --json`, fund Alice with `ths faucet <address> --amount 3`, and mine with `ths mine <n>` in another terminal wherever the program calls `produceBlock`. [Go to production](/docs/build/production#test-across-an-upgrade-boundary) shows how to read the genesis hash yourself.
+</Accordion>
+</Accordions>
+
+<Callout title="What we've checked">
+  This program typechecks against zcash.js 1.0.0-rc.1. It hasn't been run end to end here, because that needs Thus Spoke Zakura's native runtime. The printed values come from the fee rules and the SDK's own tests.
+</Callout>
+
+## Summary
+
+We've made a private payment from start to finish. We described the network so zcash.js builds valid transactions, synced before trusting any balance, reviewed a proposal before sending it, and treated "sent" and "confirmed" as two different moments. Every Zcash wallet does these same steps, just with more care around each one.
+
+Next, we'll turn this into something a shop can use: [Accept payments](/docs/build/accept-payments).
+
+<Accordions>
+<Accordion title="Sources">
+- Test helper and its THS requirements: zcash.js `docs/api/testing.md`.
+- Account birthdays and signers: zcash.js `docs/api/accounts-signers.md`.
+- Spendable at the fourth confirmation: zcash.js `tests/integration/README.md` and `ths-nu7.mjs`.
+- `wait` does not scan: zcash.js `docs/api/send-shield.md`.
+- Fee: [ZIP 317](https://zips.z.cash/zip-0317).
+</Accordion>
+</Accordions>

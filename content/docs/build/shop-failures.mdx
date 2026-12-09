@@ -1,0 +1,240 @@
+---
+title: When shop payments go wrong
+description: Harden the shop from the last chapter against crashes, a wallet that changes mid-read, disputed receipts, reorganizations and refunds.
+---
+
+The shop we built in the last chapter gets the happy path right. Alice pays the address of order 1, the wallet finds the payment, and three blocks later Bob ships. But a shop runs for months, not for one order, and over months the unhappy paths all turn up. The process crashes at the worst moment. A customer pays the right address with the wrong memo. A reorganization takes back a payment we already counted. Someone pays twice and asks for the difference back.
+
+In this chapter we'll take each of those in turn and change the shop so that none of them makes it pay anyone twice, ship twice, or decide on facts it doesn't have. One risk remains, and we'll be honest about it when we meet it: a payment can disappear after the goods have gone. The rules here are one conservative design built on what the protocol and zcash.js guarantee. Neither of them requires it, and you may choose differently, but each rule is here because a simpler one loses money somewhere.
+
+## Watching all the time
+
+Our first program synced once and looked. A real shop keeps a watcher running and looks again after every sync that reached the tip. Listing 1 shows the loop.
+
+```ts title="Listing 1: shop.ts"
+export async function followChain(wallet: WalletClient, signal: AbortSignal, onScanned: () => Promise<void>) {
+  for await (const status of wallet.watchSync({ signal })) {
+    if (status.targetReached) await onScanned(); // re-read receipts, re-run attribution
+  }
+}
+```
+
+`watchSync` hands back a stream of sync results. It doesn't start until something reads from it, so the `for await` loop is what makes it run. We only look at the receipts after a pass that reached its target, for the same reason our first `sync` helper refused to carry on otherwise: a half-finished scan is missing payments.
+
+## Reading from one moment
+
+There's a subtler problem with `readReceipts` from the last chapter. It reads several pages of history and then the details of each transaction, and the watcher keeps syncing all the while. If a new block lands between two of those reads, we end up mixing two different versions of the wallet. One part of our answer could come from before a reorganization and another part from after it.
+
+zcash.js gives every view of the wallet a scan `revision`, which changes whenever the wallet's picture of the chain changes. Listing 2 shows the lines we add to `readReceipts` so that everything it returns comes from one revision.
+
+```ts title="Listing 2: shop.ts"
+  let scan: ScanState | undefined;
+  // --snip--
+    const page = await wallet.getHistory({ accountId, limit: 200, ...(cursor ? { cursor } : {}) });
+    scan ??= page.scan;
+    if (page.scan.revision !== scan.revision || scan.scanComplete !== true) return null;
+    // --snip--
+      const tx = await wallet.getTransaction({ txid: entry.txid });
+      if (tx === null || tx.scan.revision !== scan.revision) return null;
+  // --snip--
+  // The read is consistent only if the wallet did not move while we read it.
+  const after = await wallet.getSyncStatus();
+  if (!scan || after.scan.revision !== scan.revision || scan.fullyScannedHeight === null) return null;
+  return { receipts, scannedHeight: scan.fullyScannedHeight };
+```
+
+The first page fixes the revision. Every later page and every transaction detail must carry the same one, and when we've finished, the wallet's own revision must still match. If anything moved, we return `null` and try again after the next sync, exactly as we already did for an incomplete scan. The whole function is in the accordion at the end of this chapter.
+
+## Remembering every decision
+
+In the last chapter we attributed every receipt from scratch on every pass. That's fine for one order, but it has a nasty property over time. If an order is closed or reopened, or the map of receivers changes, the same receipt could get a different answer tomorrow than it got today.
+
+So the shop writes down each decision the first time it makes one, keyed by the receipt's key. Once a receipt has been attributed to order 1 or sent to review, that answer is permanent. The one answer we never store is `wait`: it only means the memo hasn't been read yet, and the receipt must be decided again once it has. Every receipt in review waits for a person to resolve it, and only resolved receipts count towards an order. Our `orderState` function stays the same; we just pass it the receipts whose stored decision is this order.
+
+A memo that waits only holds up its own receipt. Other payments to the same order, and other orders, carry on.
+
+## Shipping once
+
+When `orderState` first says `paid` or `overpaid`, the shop ships. If it crashes just after deciding and before recording that it shipped, the next pass will see `paid` again and ship a second time.
+
+The first half of the fix is to make the decision and the record one step. In the same database transaction that sees `paid` or `overpaid`, insert one fulfilment row for the order, with its own fulfilment ID, and a shipping job that carries that ID. The row can only be inserted once, so the job can only be created once.
+
+That isn't the end of it, because the job talks to the outside world. Suppose the carrier accepts order 1 and our worker crashes before saving the tracking number. On restart, the job still looks unfinished, and running it again would book a second shipment. So the job sends its fulfilment ID to the carrier as the shipment's reference, and saves the carrier's shipment ID as soon as it gets one. On restart, it first asks the carrier whether a shipment with that reference already exists, and if so it records that one instead of booking another. If the carrier can't look shipments up by your reference, an unfinished job whose outcome is unknown goes to a person rather than being run again.
+
+The shop's other records follow the same idea. It keeps each order with its address and receiver key, each receipt's decision and who resolved it, the fulfilment rows, and the refund reservations we'll meet shortly.
+
+## When a reorganization takes a payment back
+
+A [reorganization](/docs/learn/nodes-and-light-clients#who-knows-what) replaces the newest blocks of the chain with different ones. A payment that was in a replaced block can come back as unmined, be mined again at a later height, or vanish from the wallet's history altogether. The zcash.js tests allow that last case, so the shop must handle it.
+
+Because the shop recomputes `orderState` from every complete read, it already does the right thing. A receipt that is missing, unmined, or mined again but not yet deep enough simply stops counting, and the order drops back to `seen`, `underpaid` or `unpaid`. If the order had already shipped, that's a loss, and what to do about it is a business decision. Choosing the confirmation depth is how you decide how much of that risk to accept: a deeper requirement makes it less likely and makes customers wait longer.
+
+## Refunds
+
+Sooner or later a customer pays too much and asks for the difference. A refund is harder than it sounds, because a shielded payment carries no sender address that we could pay back to, and whoever placed the order isn't necessarily the person who paid for it.
+
+So decide who may direct a refund, and put it in your checkout terms. Here is one conservative rule. A refund only covers receipts that the address rule attributed to this order; anything in review is refunded only after a person resolves it. And the money only goes to a refund address that the order's account holder enters through your authenticated site, after the overpayment has been accepted. Never refund to an address someone wrote in a memo.
+
+The other danger is paying the same refund twice. If two workers both see an overpaid order, both could send the difference. Listing 3 reserves the refund atomically in the database, sketched for PostgreSQL.
+
+```sql title="Listing 3"
+-- One transaction. Locks the order, then reserves what is left.
+SELECT accepted_zat, price_zat FROM orders WHERE order_id = $1 FOR UPDATE;
+-- $3 = destination, $4 = who authorized it, $5 = keys of the receipts that made up accepted_zat
+INSERT INTO refunds (refund_id, order_id, amount_zat, to_address, authorized_by, receipt_keys, state)
+SELECT $2, $1, o.accepted_zat - o.price_zat - COALESCE(SUM(r.amount_zat), 0), $3, $4, $5, 'reserved'
+FROM orders o LEFT JOIN refunds r ON r.order_id = o.order_id AND r.state <> 'cancelled'
+WHERE o.order_id = $1
+GROUP BY o.accepted_zat, o.price_zat
+HAVING o.accepted_zat - o.price_zat - COALESCE(SUM(r.amount_zat), 0) > 0;
+```
+
+The `FOR UPDATE` lock means only one worker at a time can reserve against an order, and the `HAVING` clause only inserts a reservation if there's something left to refund once earlier reservations are subtracted. The second worker finds nothing left and inserts nothing.
+
+The reservation also keeps the receipts it was computed from and the authorized destination. If a reorganization or a review later changes one of those receipts, you can find every refund that relied on it.
+
+Sending the refund is a payment like any other, with one rule: its idempotency key comes from the reservation, as `'refund-' + refundId`. Record the payment's operation ID on the refund row before anything is signed. If the process dies mid-send, recover the refund the way an exchange recovers a withdrawal, as described in [Recover an attempt](/docs/build/exchange-failures#recover-an-attempt).
+
+## Keep spending keys off the shop server
+
+A refund needs spending authority, so it runs wherever the signer lives. The watcher doesn't. It only needs to see payments, so it should hold nothing that can spend them.
+
+```ts title="Listing 4: shop.ts"
+export async function watchOnly(wallet: WalletClient, light: LightClient, ufvk: string, createdAt: number) {
+  const birthday = await resolveBirthday({ light, firstScanHeight: createdAt });
+  return wallet.accounts.import({ viewingKey: ufvk, birthday, viewOnly: true, name: 'Shop' });
+}
+```
+
+Listing 4 imports the shop's account on the server from its unified full viewing key, as view-only. The birthday is the height at which you created the account, so the first scan doesn't start from the beginning of the chain. A view-only account reports every amount as not spendable, and if the server is ever compromised, the attacker can read the shop's payments but not move them.
+
+<Accordions>
+<Accordion title="The whole module">
+
+```ts title="shop.ts"
+import { addresses, getConsensusContext, resolveBirthday } from '@zcashlabs/zcash.js';
+import type { AccountId, LightClient, Memo, Network, ScanState, WalletClient } from '@zcashlabs/zcash.js';
+
+const MAX_ZATOSHIS = 21_000_000n * 100_000_000n;
+
+export async function paymentUri(network: Network, address: string, zatoshis: bigint, memo: string) {
+  if (zatoshis <= 0n || zatoshis > MAX_ZATOSHIS) throw new Error('amount out of range');
+  const memoBytes = new TextEncoder().encode(memo);
+  if (memoBytes.length > 512) throw new Error('memo longer than 512 bytes');
+  const decoded = await addresses.decode({ network, address }); // throws for another network
+  if (!decoded.knownReceivers.includes('orchard')) throw new Error('not an Ironwood-capable address');
+  const whole = zatoshis / 100_000_000n;
+  const fraction = (zatoshis % 100_000_000n).toString().padStart(8, '0');
+  return `zcash:${address}?amount=${whole}.${fraction}&memo=${Buffer.from(memoBytes).toString('base64url')}`;
+}
+
+export async function followChain(wallet: WalletClient, signal: AbortSignal, onScanned: () => Promise<void>) {
+  for await (const status of wallet.watchSync({ signal })) {
+    if (status.targetReached) await onScanned(); // re-read receipts, re-run attribution
+  }
+}
+
+export async function watchOnly(wallet: WalletClient, light: LightClient, ufvk: string, createdAt: number) {
+  const birthday = await resolveBirthday({ light, firstScanHeight: createdAt });
+  return wallet.accounts.import({ viewingKey: ufvk, birthday, viewOnly: true, name: 'Shop' });
+}
+
+export interface Receipt {
+  key: string;              // `${txid}:${pool}:${outputIndex}`: one row per output, forever
+  value: bigint;
+  receiver: string | null;  // Ironwood receiver of the address paid, as hex; null = no evidence
+  memo: Memo;               // 'unknown' until the wallet has read the full transaction
+  minedHeight: number | null;
+}
+
+export async function receiverKey(network: Network, address: string, height: number) {
+  const decoded = await addresses.decode({ network, address });
+  const context = getConsensusContext({ network, targetHeight: height });
+  const selected = await addresses.selectReceiver({ address: decoded, pool: 'ironwood', context });
+  return Buffer.from(selected.bytes).toString('hex');
+}
+
+/** Every shielded receipt of the account, all from ONE wallet revision, or null: change nothing, retry. */
+export async function readReceipts(wallet: WalletClient, accountId: AccountId) {
+  const receipts: Receipt[] = [];
+  let scan: ScanState | undefined;
+  let cursor: string | undefined;
+  do {
+    const page = await wallet.getHistory({ accountId, limit: 200, ...(cursor ? { cursor } : {}) });
+    scan ??= page.scan;
+    if (page.scan.revision !== scan.revision || scan.scanComplete !== true) return null;
+    const height = scan.fullyScannedHeight;
+    if (height === null) return null;
+    for (const entry of page.items) {
+      if (entry.totalReceived === 0n) continue;
+      const tx = await wallet.getTransaction({ txid: entry.txid });
+      if (tx === null || tx.scan.revision !== scan.revision) return null;
+      for (const out of tx.outputs) {
+        if (out.pool !== 'ironwood' || !out.receivingAccountIds.includes(accountId)) continue;
+        if (out.isChange === true || out.sendingAccountIds.includes(accountId)) continue;
+        if (out.value === null) return null; // an unknown amount is not zero
+        const receiver = out.address === null ? null : await receiverKey(wallet.network, out.address, height);
+        receipts.push({ key: `${out.txid}:${out.pool}:${out.outputIndex}`, value: out.value,
+          receiver, memo: out.memo, minedHeight: entry.minedHeight });
+      }
+    }
+    cursor = page.nextCursor ?? undefined;
+  } while (cursor);
+  // The read is consistent only if the wallet did not move while we read it.
+  const after = await wallet.getSyncStatus();
+  if (!scan || after.scan.revision !== scan.revision || scan.fullyScannedHeight === null) return null;
+  return { receipts, scannedHeight: scan.fullyScannedHeight };
+}
+
+export type Attribution =
+  | { kind: 'order'; orderId: string }
+  | { kind: 'review'; reason: 'no-receiver' | 'unknown-receiver' | 'memo-conflict' }
+  | { kind: 'wait' }; // provisional: never store it; decide again once the memo is read
+
+/** Only the address paid attributes a receipt. Store 'order' and 'review' by receipt key. */
+export function attribute(r: Receipt, orderByReceiver: ReadonlyMap<string, string>): Attribution {
+  if (r.receiver === null) return { kind: 'review', reason: 'no-receiver' };
+  const orderId = orderByReceiver.get(r.receiver);
+  if (orderId === undefined) return { kind: 'review', reason: 'unknown-receiver' };
+  if (r.memo.kind === 'unknown') return { kind: 'wait' };
+  if (r.memo.kind === 'empty' || (r.memo.kind === 'text' && r.memo.text === orderId)) return { kind: 'order', orderId };
+  return { kind: 'review', reason: 'memo-conflict' }; // other text, or binary
+}
+
+export type OrderState = 'unpaid' | 'seen' | 'underpaid' | 'paid' | 'overpaid';
+
+/** `receipts`: only those whose stored attribution is this order. `depth`: your policy. */
+export function orderState(receipts: readonly Receipt[], price: bigint, scannedHeight: number, depth: number) {
+  const accepted = receipts
+    .filter(r => r.minedHeight !== null && scannedHeight - r.minedHeight + 1 >= depth)
+    .reduce((sum, r) => sum + r.value, 0n);
+  let state: OrderState = 'paid';
+  if (receipts.length === 0) state = 'unpaid';
+  else if (accepted === 0n) state = 'seen';
+  else if (accepted < price) state = 'underpaid';
+  else if (accepted > price) state = 'overpaid';
+  return { state, accepted };
+}
+```
+
+</Accordion>
+<Accordion title="Going further: late payments and partial payments">
+If a price was quoted for a limited time, decide in advance whether a payment that arrives late is accepted or refunded, and say so at checkout. An underpaid order can show a new request for the remainder at the same address; every receipt the address rule attributes to the order is added up.
+</Accordion>
+</Accordions>
+
+## Summary
+
+Every change in this chapter follows from one idea: never let a missing or changing fact look like a decided one. The shop reads from a single wallet revision or not at all. It writes each attribution down once and never stores a "not yet". It records fulfilment and reserves refunds inside database transactions, so a crash or a second worker can't repeat them, and it carries the fulfilment ID all the way to the carrier, so a lost reply can't book a second shipment. It lets a reorganization take back what it counted, and it keeps spending keys away from the machine that watches.
+
+Next, we'll take the same ideas to an exchange, where money flows in both directions: [Exchange integration](/docs/build/exchange-integration).
+
+<Accordions>
+<Accordion title="Sources">
+- `watchSync` starts on first read and must be consumed: zcash.js `docs/api/sync.md`.
+- Scan revisions on history pages and transaction details: zcash.js 1.0.0-rc.1 `dist/src/types.d.ts`; `bindings/crates/core/src/wallet/query.rs`.
+- A reorganized receipt can disappear from history: zcash.js `tests/integration/ths-nu7.mjs`.
+- View-only import and birthdays: zcash.js `docs/api/accounts-signers.md`.
+- The attribution, fulfilment and refund rules are this guide's design, reviewed against those sources.
+</Accordion>
+</Accordions>

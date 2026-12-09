@@ -1,0 +1,98 @@
+---
+title: Signing somewhere else
+description: Keep the spending key outside the wallet. Plug in a custom signer, or carry a partially created transaction to an external signer and back.
+---
+
+So far Alice's spending key has lived in a memory signer inside our program. Plenty of apps can't do that. The key might live on a hardware device, on a machine that's never online, or with a custody service. How does a wallet pay Bob when it can't sign?
+
+zcash.js is ready for this because signing was always a separate job. Remember the account and the signer from [A wallet and an account](/docs/tools/zcashjs/open-wallet): the wallet builds and proves transactions, a signer authorizes them, and the wallet finalizes and submits. In this chapter we'll move the signer out.
+
+What travels between them is a PCZT, a *partially created Zcash transaction*. It's a transaction with the proposal's inputs and outputs filled in, plus the extra data a signer needs, but not yet finished.
+
+## A signer as a function call
+
+The simplest case is a signer your code can call directly, such as a library that talks to a device. `createCustomSigner(adapter)` wraps your own implementation of the `Signer` interface, which has three methods. `getCapabilities()` describes what the backend can sign. `getAccount({ network, selector })` returns the account the backend holds keys for. And `authorize(request)` authorizes the PCZT bytes in `request.pczt` and returns the result.
+
+The adapter must describe the real backend honestly; zcash.js ships no ready-made hardware wallet integration. Once you have a signer, attach it as we did with Alice's, or pass it for a single payment with `wallet.send({ proposal, signer })`. Either way, the rest of the payment flow is unchanged.
+
+There's one limit to know. Custom signers support single-step proposals only, and a proposal with more than one transaction fails with `PCZT_MULTI_STEP_UNSUPPORTED`.
+
+## A signer you carry bytes to
+
+Sometimes the signer isn't something you can call at all. It's a file you copy to an offline machine, or a QR code you show a phone. Then we export the PCZT's bytes, carry them over, and import what comes back.
+
+<ZjsPcztFlow />
+
+The trip starts from a proposal Alice has already reviewed, exactly as in [Paying Bob](/docs/tools/zcashjs/send-and-shield). Instead of calling `send`, call `wallet.build({ proposal })`. That turns the proposal into the unfinished transaction we'll give the signer, a `PcztArtifact`, and Listing 1 takes it as `prepared`.
+
+```ts title="Listing 1: external-sign.ts"
+import type { PcztArtifact, WalletClient } from '@zcashlabs/zcash.js';
+
+export async function externalSign(
+  wallet: WalletClient,
+  prepared: PcztArtifact,
+  exchangeWithSigner: (bytes: Uint8Array) => Promise<Uint8Array>,
+) {
+  const exchange = await wallet.pczt.export({ pczt: prepared });
+  const returned = await exchangeWithSigner(exchange.bytes);
+  const authorized = await wallet.pczt.import({
+    operationId: exchange.operationId, bytes: returned,
+  });
+  if (!authorized.authorizationComplete) {
+    throw new Error('The signer did not authorize the transaction');
+  }
+  // A signer may authorize an unproved artifact; the wallet adds proofs afterwards.
+  const complete = authorized.proofsComplete ? authorized : await wallet.prove({ pczt: authorized });
+  const pending = await wallet.finalize({ pczt: complete });
+  await pending.broadcast(); // finalize does not submit
+  return pending;            // keep the handle to wait for confirmation
+}
+```
+
+If the signer can only authorize a transaction that already has its proofs, call `wallet.prove({ pczt })` before exporting. Otherwise the proofs can come after, which is why Listing 1 checks `proofsComplete` on the way back. rc.1's own custom-signer path follows the same order: it proves first if the signer needs that, and otherwise signs and then proves. That's one reason `wallet.send` with a custom signer is the safer choice when it fits.
+
+The other thing to notice is the last two calls. `finalize` checks the result and stores the final bytes, but it doesn't submit them. We call `broadcast()` ourselves, then wait for confirmation with `watchSync()` running, exactly as in [Paying Bob](/docs/tools/zcashjs/send-and-shield).
+
+Throughout the trip, the operation stays in the wallet's journal. Only bytes leave, and when they come back, the wallet's core checks the returned effects and authorization again. Treat exported PCZTs as sensitive all the same, because they describe the whole payment.
+
+<Accordions>
+<Accordion title="Going further: inspecting PCZT bytes without a wallet" id="inspect-pczt-bytes-on-their-own">
+
+The standalone `pczt` namespace parses and inspects bytes with no wallet involved:
+
+```ts title="inspect-pczt.ts"
+import { pczt } from '@zcashlabs/zcash.js';
+import type { ConsensusContext } from '@zcashlabs/zcash.js';
+
+export async function inspectPczt(bytes: Uint8Array, context: ConsensusContext) {
+  const handle = await pczt.parse({ bytes, context, maxBytes: 4 * 1024 * 1024 });
+  try {
+    return await pczt.inspect({ pczt: handle });
+  } finally {
+    await handle.dispose();
+  }
+}
+```
+
+It also has `serialize`, `combine` and `redact`. Dispose every `PcztHandle` you get.
+
+Parsing needs the right consensus context. Reuse the proposal's `context` when you have it. Otherwise derive one with `getConsensusContext({ network, targetHeight })`, but only when you know the network and height the PCZT was made for. Don't substitute the current tip. The context picks the consensus branch ID, and a transaction signed for one branch is invalid under another; [Transactions](/docs/learn/transactions#branch-ids-bind-a-transaction-to-an-upgrade) explains why.
+
+Parsing and inspecting prove nothing about authorization, consensus validity or whether the transaction was ever submitted.
+
+</Accordion>
+</Accordions>
+
+## Summary
+
+Signing is its own role in zcash.js, so moving it out of the app is a matter of choosing the signer, not rewriting the wallet. A custom signer plugs into the normal `send` flow for single-step payments. For a signer you can only reach by carrying bytes, we export a PCZT, import what comes back, add proofs if they're missing, finalize, and then broadcast ourselves.
+
+Next: [Shipping a wallet](/docs/tools/zcashjs/shipping) covers what changes on each platform and what your app must protect.
+
+<Accordions>
+<Accordion title="Sources">
+- Signers, custom signers and the single-step limit: zcash.js `docs/api/signing.md`.
+- PCZT export, import, prove and finalize: `docs/api/signing.md`, `docs/api/examples/pczt.ts`.
+- Signing order in rc.1's executor: rc.1 `dist/src/wallet/execute.js`.
+</Accordion>
+</Accordions>

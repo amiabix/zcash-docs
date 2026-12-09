@@ -1,0 +1,169 @@
+---
+title: Shipping a wallet
+description: What zcash.js needs on Node, in browsers and on React Native, what your app must protect, what each server learns, and what isn't qualified yet.
+---
+
+Our program runs in Node on a developer's machine. A real wallet runs on someone's phone or in their browser, holds real money, and talks to servers the user never sees. Two questions come up before you ship. What changes on each platform? And what does your app still have to protect that zcash.js can't protect for you?
+
+Here's what usually happens. You move Alice's program into a browser, it typechecks, and its first network request fails: the browser needs a gRPC-Web endpoint that allows your page's origin, and a standard lightwalletd serves native gRPC. The API is the same everywhere; what changes per platform is where the wallet engine runs, how the light client reaches lightwalletd, which storage is durable, and how the Sapling proving parameters arrive. For each platform below, two checks tell you it's working: the first request succeeds, and a wallet you close and reopen still has its account.
+
+## Node
+
+Node is where we've been all along. The wallet engine is WebAssembly in worker threads, and the light client speaks native gRPC through `@grpc/grpc-js`.
+
+For a wallet that must persist, deploy on Linux. `node-filesystem` storage relies on `/usr/bin/flock` for crash-safe ownership, and Linux is the documented, tested deployment. rc.1's filesystem code also has macOS and Windows paths, but durable storage there isn't qualified. `memory` storage works anywhere.
+
+Remember to dispose signers. In rc.1, a signer from `accounts.create`, `import` or `restoreSigner` that you never dispose keeps the wallet's worker alive, and the process won't exit on its own. rc.2 lets an idle signer go.
+
+## Browsers
+
+In a browser you import zcash.js through your bundler. The single import isn't a single file, though. The WebAssembly engine, its workers and, in rc.1, the proving parameters are separate assets loaded when needed, and you must deploy every one of them. The repository checks this with a Vite build using `assetsInlineLimit: 0`; library-mode builds that inline assets aren't qualified. The [browser starter](https://github.com/zcashlabs/zcashjs/tree/main/examples/browser) has a working setup. Queries alone don't start the wallet engine.
+
+Browsers can't speak native gRPC, so the light client uses gRPC-Web. Your lightwalletd endpoint must serve gRPC-Web and allow your page's origin through CORS; a standard native-gRPC lightwalletd on its own won't work.
+
+Durable storage is `browser-opfs`, which needs a secure context and belongs to your origin. Clearing site data deletes it, and you must never open one wallet from two tabs. The default engine is single-threaded. An optional threaded mode needs a separately pinned threaded runtime, cross-origin isolation and `SharedArrayBuffer`.
+
+## React Native
+
+React Native gets its engine from a companion package, a native library, so install both from the same tag. The native package pins the SDK's exact version.
+
+```sh
+npm install @zcashlabs/zcash.js@next @zcashlabs/zcash.js-native@next
+cd ios && pod install   # bare React Native; Expo: add the plugin, use a development build
+```
+
+The native core is a TurboModule, so the app needs React Native's New Architecture. The rc.1 native package declares React Native 0.77.0 or later and iOS 15.1 or later, and ships Android libraries for `arm64-v8a` and `x86_64` only. The repository's documentation sets React Native 0.79, or Expo SDK 53, as the minimum, and its CI tests Expo SDK 53 and 58. Expo Go can't load the module, so use a development build.
+
+The light client is where rc.1 differs most. On React Native it speaks gRPC-Web, not native gRPC, so point it at a gRPC-Web endpoint and pass a `fetch` that can stream, such as `expo/fetch`. React Native's default `fetch` can't stream, and block streams fail without one. In rc.2 only, the native library speaks gRPC itself, and standard lightwalletd endpoints work with no `fetch`.
+
+The app bundle carries no proving parameters. You pass `nativeProving({ directory })` and fill that directory once with `downloadProvingParameters`, about 51 MB from `https://download.z.cash/downloads/` or from a `baseUrl` you choose. Each file is checked natively before it's moved into place. Listing 1 does both.
+
+```ts title="Listing 1: react-native-wallet.ts"
+import { createWalletClient, downloadProvingParameters, nativeProving } from '@zcashlabs/zcash.js';
+
+export async function prepareProving(directory: string, streamingFetch: typeof fetch) {
+  // Ask the user first: about 51 MB. Suggest Wi-Fi.
+  await downloadProvingParameters({ directory: `${directory}/zcash-params`, fetch: streamingFetch });
+}
+
+export async function openOnDevice(
+  directory: string, key: Uint8Array, grpcWebEndpoint: string, streamingFetch: typeof fetch,
+) {
+  return createWalletClient(grpcWebEndpoint, {
+    network: 'testnet',
+    storage: { kind: 'native-filesystem', path: `${directory}/wallet`, encryptionKey: key },
+    proving: nativeProving({ directory: `${directory}/zcash-params` }),
+    transportOptions: { fetch: streamingFetch },
+  });
+}
+```
+
+Storage and proving directories are absolute paths starting with `/`, not `file://` URIs, so strip the scheme from Expo's directory URIs.
+
+<Callout type="error" title="rc.1: Sapling proofs on React Native can fail">
+  In rc.1, `createWalletClient` copies the `proving` options, and the copy loses the `nativeProving` directory. A Sapling proof can then fail with `ASSET_UNAVAILABLE` even though `downloadProvingParameters` succeeded. rc.2 fixes this. On rc.1, keep React Native wallets on the default Ironwood-only policy and also refuse any proposal with a Sapling output: the policy fixes inputs and change, but a payment to a Sapling-only address still needs a Sapling proof. Check every output's `pool` before approval, and test any Sapling path on a device before shipping it.
+</Callout>
+
+A few more things matter on a phone. Keep the storage key and the phrase in the Keychain on iOS or a Keystore-backed store on Android, and restore the signer the first time the user signs after each launch. Keep the wallet in a directory the operating system doesn't back up; in rc.2 only, the native package exports `noBackupDirectory()` for this. Hermes has no `crypto.getRandomValues`, so `generateMnemonic` from `@scure/bip39` throws. With Expo, draw entropy from `expo-crypto` and use `entropyToMnemonic`; in a bare app, import `react-native-get-random-values` first in your entry file. And change the SDK only in a native build. An over-the-air update that changes the SDK's JavaScript without its native library breaks wallet opening on installed apps.
+
+The repository has a much longer React Native guide, covering background sync, store submission and crash symbolication. Its pages describe rc.2, so check each item against the version you ship.
+
+## What your app protects
+
+A shielded payment hides the sender, receiver and amount on chain. Your app can still leak all three off chain, through the files it writes, the logs it keeps and the servers it asks. zcash.js protects some of this, and the rest is up to you. For what the chain itself hides, see [Privacy model](/docs/learn/privacy-model).
+
+Start with what's stored where. The recovery phrase lives only in your app: zcash.js never stores it, so you collect it, back it up and clear it. The spending authority lives in a memory signer in the engine, is never written to the database, and is dropped on `dispose()`. Everything else lives in the wallet database: viewing keys, addresses, history, memos and payment records. That's plaintext unless you pass an `encryptionKey`, as in [A wallet and an account](/docs/tools/zcashjs/open-wallet#encrypt-at-rest). Treat it as sensitive even though it can't spend, because viewing keys reveal the account's whole history. Any PCZT you export is yours to protect.
+
+A few limits are worth knowing. Clearing byte arrays is best effort; JavaScript strings, garbage-collected copies and crash dumps can keep secrets. WebAssembly workers and the React Native native library aren't secure enclaves, and code in the same origin or app can read the wallet's memory, so serve the SDK's assets from your own deployment and use a Content Security Policy. Without secure randomness, zcash.js fails closed with `ENTROPY_UNAVAILABLE`. And zcash.js writes no logs. What your app logs is your choice, so keep phrases, keys, addresses and transaction IDs out of it. When you report an SDK issue, use synthetic data only.
+
+## What servers learn
+
+Every request tells a server something. An address balance or UTXO query reveals those addresses, and that one client holds them together. A transaction fetch or status check reveals interest in that transaction. The ranges and timing of sync reveal when the wallet is active and roughly where its birthday is. A broadcast reveals that this connection sent these bytes. An online startup recovery queries the wallet's recorded transactions. And every request reveals the device's IP address and the time.
+
+zcash.js never sends viewing or spending keys to fetch chain data, never fails over to other providers on its own, and has no remote proving. A proxy adds another observer, and a bearer token links your requests together. The endpoint form's offline startup recovery sends nothing when the wallet opens; the component form defaults to online recovery when it has a light client, unless you pass `recovery: { mode: 'offline' }`. In rc.2 only, a wallet that downloads the Sapling parameters reveals its IP address and the time to `download.z.cash`, which hints that a Sapling proof is coming; self-host the files or use the parameters package to avoid that.
+
+Choose endpoints you trust, because every one of them sees your users' addresses and timing. To hide which records you ask for, zcash.js offers private retrieval, described below.
+
+## Current limits
+
+The package is an experimental prerelease, and the repository lists what isn't there or isn't qualified yet:
+
+- No managed asset hosting, persistent secret vault, database backup API, remote proving or concrete hardware-signer integration.
+- Durable Node storage is qualified on Linux only, not on macOS or Windows.
+- Fresh databases, reopening and the Linux closed-wallet backup procedure are tested, but migrating older wallet databases isn't qualified.
+- A complete send and receive in a live browser isn't qualified.
+- On React Native, device checks cover viewing, storage, encryption and reopening, but a live testnet sync and send on a device isn't qualified.
+
+Test the exact combination you ship. The SDK's own test matrix doesn't cover every deployment.
+
+<Accordions>
+<Accordion title="Going further: private retrieval" id="private-retrieval-pir">
+
+Private information retrieval, or PIR, lets the wallet ask a server for a record without the server learning which record. zcash.js uses it for three opt-in products, each set in the wallet's `pir` option. `status` powers `wallet.privateStatus({ txid })`, so the server doesn't learn which transaction you asked about. `receiver` powers `wallet.recoverReceivers({ accountId })`, so it doesn't learn which one-time Ironwood receivers are yours. `enhance` works during `sync()`, so it doesn't learn which Ironwood notes you're completing, and those transactions are never fetched from lightwalletd. With `pir` unset, zcash.js sends no PIR traffic, and it never silently switches between private and public lookups.
+
+```ts title="private-status.ts"
+import { createWalletClient } from '@zcashlabs/zcash.js';
+import type { PirOptions, TxId, WalletClient, WalletStorage } from '@zcashlabs/zcash.js';
+
+// Choose the PIR products once and open the wallet with them every time:
+// a wallet that relies on `enhance` and syncs without it fetches protected
+// transactions from lightwalletd.
+export const pir: PirOptions = {
+  status: { origin: 'https://wallet-pir.valargroup.dev' },
+};
+
+export function openWallet(endpoint: string, storage: WalletStorage) {
+  return createWalletClient(endpoint, { network: 'mainnet', storage, pir });
+}
+
+/** `wallet` is the app's already-open wallet, opened by `openWallet` above. */
+export async function checkPrivately(wallet: WalletClient, txid: TxId) {
+  const synced = await wallet.sync();
+  if (!synced.targetReached) throw new Error('Sync stopped before reaching its target');
+  return wallet.privateStatus({ txid }); // { state: 'notFound' | 'mempool' | 'mined' | 'forked', height? }
+}
+```
+
+Valar Group publishes PIR servers for mainnet only; there's no public PIR server for testnet or Regtest. `privateStatus` needs a synced wallet, because the server's snapshot must be anchored to one of the last 1,000 blocks the wallet scanned, and a manifest naming any other block is refused. A fresh, never-synced wallet has nothing to check it against.
+
+`recoverReceivers` runs one round. The first round turns receiver recovery on for that account, and it stays on. Payments it finds wait for ordinary sync to admit them, reported as `awaitingAdmission`, and `upgradeRequired` means the service needs a newer SDK.
+
+With `enhance`, a server snapshot newer than the wallet's scan, or one that doesn't match it, is skipped, and those notes wait for a later pass. A PIR failure doesn't stop the rest of the sync: the sync completes and then rejects with that error. `enhance` needs a native or WASI engine, meaning React Native or a `runtime.engine`. The browser WebAssembly wallet lacks the clock the PIR client needs and fails with `RUNTIME_UNAVAILABLE`. Open the wallet with `pir.enhance` every time, or protected transactions get fetched from lightwalletd again. Each request is bounded by `pir.timeoutMs`, 60 seconds by default.
+
+PIR hides what you ask, not who asks or when. The server still sees your IP address and timing. To hide the address, pass a `pir.fetch` that routes through Tor or a proxy you trust and sends no cookies, with `credentials: 'omit'`. zcash.js has no built-in Tor support.
+
+</Accordion>
+<Accordion title="Going further: coin-holder voting" id="coin-holder-voting">
+
+The companion package `@zcashlabs/zcash.js-voting` adds shielded coin-holder voting over Valar Group's `zcash_voting`, which implements the draft ZIPs 1198, 1200 and 1244. It runs eligibility at a snapshot, delegation, ballots and the round driver inside the wallet's own engine, so delegation is signed without the spending key leaving the engine.
+
+```sh
+npm install @zcashlabs/zcash.js@next @zcashlabs/zcash.js-voting@next
+```
+
+`createVoting(wallet, { config, network, walletId })` opens voting on an existing wallet. `config` must be a static config URL pinned by its SHA-256, with `?checksum=sha256:` and 64 hex digits. The only published config is Valar's testnet staging config, and no mainnet config is published, so mainnet voting isn't available yet.
+
+On Node and in browsers, voting runs on a separate engine, `@zcashlabs/zcash.js-voting/engine`, compiled to WebAssembly with threads, which the wallet uses through `runtime.engine`. Browsers need a bundler and cross-origin isolation. In rc.1 the voting package doesn't ship that engine: `createEngine({ wasm, root })` requires `wasm`, the `engine.wasm` from a voting engine build you supply. In rc.2 only, the engine ships in `@zcashlabs/zcash.js-voting-engine` and `wasm` is optional, and React Native uses `@zcashlabs/zcash.js-native-voting` in place of `@zcashlabs/zcash.js-native`. Also in rc.2 only, voting failures are `VotingError`s, tested with the package's `isVotingError`; `isZcashError` doesn't match them, and rc.1's voting package doesn't export it.
+
+Like PIR, voting hides what is sent, not who sends it. Route its requests through Tor or a trusted proxy with the `fetch` option, and use a `fetch` that sends no cookies.
+
+</Accordion>
+</Accordions>
+
+## Summary
+
+The same code runs on Node, in browsers and on React Native, but each platform asks something different of you: Linux for durable Node wallets, every emitted asset and a gRPC-Web endpoint in the browser, and a native build, a streaming `fetch` and care around Sapling on React Native with rc.1. On every platform, your app guards the phrase and the database, chooses servers it trusts, and remembers that each request tells a server something.
+
+Next: [API reference](/docs/tools/zcashjs/api-reference) lists every export for when you need to look something up.
+
+<Accordions>
+<Accordion title="Sources">
+- Platform requirements and transports: zcash.js `docs/api/platforms.md` and the rc.1 `@zcashlabs/zcash.js-native` `package.json`.
+- React Native guide: `docs/api/react-native-wallet.md`.
+- rc.1 proving bug: rc.1 `dist/src/runtime/react-native-proving.js`; fix listed in the repository's `CHANGELOG.md`.
+- Storage, secrets and network disclosure: `docs/api/security-privacy.md`.
+- Private retrieval: `docs/api/private-retrieval.md`.
+- Voting, including the draft ZIP numbers: `docs/api/voting.md`.
+- Current limits: `docs/api/platforms.md`, current limits section.
+</Accordion>
+</Accordions>

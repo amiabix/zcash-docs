@@ -1,0 +1,23 @@
+---
+title: Tools
+description: Thus Spoke Zakura for a local chain, zcash.js for your code.
+---
+
+Where will your code run? To test a wallet payment on your laptop, start a private chain with Thus Spoke Zakura, then point your application's zcash.js wallet at that chain. If you only want to inspect a transaction on an existing network, start with zcash.js on its own.
+
+Thus Spoke Zakura runs a private chain on your machine. It starts a node, a lightwalletd server and a funded wallet in one command, so you can make payments in seconds with nothing of value at stake. When you're done, it throws the whole chain away.
+
+zcash.js is the SDK your application uses. It can query a node, stream blocks from lightwalletd, and run full wallets that sync, propose, sign and send, in Node, in browsers and in React Native.
+
+<ToolsMap />
+
+zcash.js also has a testing entry point that starts a Thus Spoke Zakura chain from inside your test suite, which is how [Your first shielded payment](/docs/build/first-payment) works.
+
+<Cards>
+  <Card title="Thus Spoke Zakura" href="/docs/tools/thus-spoke-zakura">
+    A disposable test chain with a node, lightwalletd and funded accounts.
+  </Card>
+  <Card title="zcash.js" href="/docs/tools/zcashjs">
+    Read the chain and run wallets from TypeScript.
+  </Card>
+</Cards>

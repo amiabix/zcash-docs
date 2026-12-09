@@ -1,0 +1,429 @@
+---
+title: Paying Bob
+description: Finish the running program. Alice plans a 1 ZEC payment to Bob, reviews exactly what will happen, sends it, and waits for it to confirm.
+---
+
+Everything so far has been preparation. Alice has a wallet, an account and a signer. Now she pays Bob 1 ZEC. Before she can, she needs money, and Bob needs an address.
+
+## Funding Alice
+
+To reproduce the numbers in this chapter, Alice needs exactly one 3 ZEC note. On testnet that means one payment of 3 testnet ZEC, often called TAZ, to the address our program prints:
+
+1. Run `alice.ts` and copy the address after `Alice receives at`.
+2. From a testnet wallet you control, send that address one payment of 3 TAZ.
+3. Run `alice.ts` again every few minutes. The note shows up first in `total`, and once it has enough confirmations, the program prints `spendable 3`.
+
+We don't name a public faucet, because none appears in the sources these pages are checked against; the SDK's own testnet harness also just says to fund the wallet with testnet TAZ. If you have none, the payment in this chapter runs end to end on a private chain instead, with a built-in faucet: [Testing on Regtest](/docs/tools/zcashjs/testing) funds Alice with exactly this note and pays Bob from it.
+
+Bob's address can be any testnet unified address with an Orchard receiver. On this network, paying that receiver creates an Ironwood note. For a quick test, copy `alice.ts` into a second folder, generate a second phrase for it as in [A wallet and an account](/docs/tools/zcashjs/open-wallet#alices-recovery-phrase), and use the address it prints. It will still say "Alice", but the account belongs to Bob.
+
+## Two halves
+
+A payment in zcash.js happens in two halves. First the wallet makes a plan, called a proposal, that fixes everything that will be signed: which notes Alice spends, who gets what, her change, the fee and when the transaction expires. Alice looks at the plan and says yes or no. Only then does the wallet carry it out.
+
+<ZjsAlicePaysBob />
+
+## Planning the payment
+
+Our program needs two new inputs: Bob's address, and a name for this payment. Add Listing 1 after the balance is printed.
+
+```ts title="Listing 1"
+    const bobAddress = process.env.BOB_ADDRESS;
+    const paymentId = process.env.PAYMENT_ID;
+    if (!bobAddress || !paymentId) return;
+
+    const proposal = await wallet.propose({
+      accountId: alice.id,
+      to: bobAddress,
+      amount: parseZec('1'),
+      memo: { text: 'Thanks, Bob' },
+      idempotencyKey: paymentId,
+    });
+```
+
+Add `parseZec` to the import as well. If either variable is missing, the program stops after the balance, just as before.
+
+`propose` picks Alice's notes under the wallet's policy and locks them, so another payment can't grab the same ones. It doesn't sign anything. And under the default policy it makes no network request either: it plans from what the last sync found, which is why the wallet must be freshly synced.
+
+The `idempotencyKey` is the name of this payment. Give each payment you intend to make once its own key, and keep using that key if you're retrying the same payment. Reusing a key for a different payment fails with `IDEMPOTENCY_CONFLICT`. In a real app the key would be something like the row ID of Alice's "pay Bob" request.
+
+Be precise about what the key promises. When you call `propose` again with the same key, rc.1 first looks for a proposal it kept under that key. If it finds one, you get that proposal back with its original `operationId`. If the lookup misses, `propose` carries on and makes a fresh proposal with a new operation ID. So save `proposal.operationId` as soon as `propose` returns, and when you're recovering a payment Alice already approved, compare the ID you get back with the saved one before anything is signed. [When things go wrong](/docs/tools/zcashjs/operations-and-errors#continuing-an-unfinished-payment) does exactly that.
+
+## Showing Alice the plan
+
+A proposal can contain several transactions, which zcash.js calls steps, and each has inputs, outputs, a fee and an expiry. Alice should see all of it before she agrees. Listing 2 turns a proposal into lines of text. Put it above `main`.
+
+```ts title="Listing 2"
+function describe(proposal: Proposal): string[] {
+  const lines = [`Total fee: ${formatZec(proposal.totalFee)} ZEC`];
+  for (const step of proposal.steps) {
+    lines.push(`Transaction ${step.index + 1} of ${proposal.steps.length}: fee ${formatZec(step.fee)} ZEC, expires at height ${step.expiryHeight}`);
+    for (const input of step.inputs) lines.push(`  spend ${formatZec(input.value)} ZEC from ${input.pool}`);
+    for (const output of step.outputs) {
+      const amount = `${formatZec(output.amount)} ZEC into ${output.pool}`;
+      if (output.kind === 'payment') {
+        const m = output.memo;
+        const memo = m === null ? '' : `, memo ${m.bytes !== undefined ? showMemo(m.bytes) : JSON.stringify(m.text)}`;
+        lines.push(`  pay ${amount} to ${output.address}${memo}`);
+      } else {
+        // Change goes back to this wallet; its address can be null here.
+        lines.push(`  ${output.kind}: ${amount} back to this wallet`);
+      }
+    }
+  }
+  return lines;
+}
+```
+
+Every payment output shows Bob's full address, the amount, the memo, and the pool the money lands in. That last one is worth checking. The wallet's policy decides where Alice's inputs and change come from, but not where Bob's output goes; that depends on the receivers in his address. An app that promises a shielded payment checks the payment pool here.
+
+Memos need a little care, which is what Listing 3 is for. Put it above `describe`.
+
+```ts title="Listing 3"
+// rc.1 returns every reviewed memo as bytes, including text memos.
+function showMemo(bytes: Uint8Array): string {
+  try {
+    const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes).replace(/\0+$/, '');
+    return JSON.stringify(text); // quotes and escapes newlines and control characters
+  } catch {
+    const hex = Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+    return `raw bytes 0x${hex}`;
+  }
+}
+```
+
+In rc.1, a proposal hands back every memo as bytes, even one we wrote as text. So we decode it, and if it's valid text we quote it with `JSON.stringify`. The quoting isn't cosmetic. A memo can contain a newline followed by text that looks like another line of the review, and escaping it stops a sender from forging lines on Alice's screen. A memo that isn't valid UTF-8 text is shown as its raw bytes in hex, without trying to interpret them.
+
+## Asking for approval
+
+Now we show the plan and ask. Add Listing 4 after the proposal, and import `createInterface` from `node:readline/promises` and the `Proposal` type.
+
+```ts title="Listing 4"
+    for (const line of describe(proposal)) console.log(line);
+    const prompt = createInterface({ input: process.stdin, output: process.stdout });
+    const answer = await prompt.question('Send it? (yes/no) ');
+    prompt.close();
+    if (answer !== 'yes') {
+      await wallet.operations.abandon({ operationId: proposal.operationId });
+      return;
+    }
+```
+
+For Alice's payment the review looks like this. The two values in angle brackets are filled in from your own run:
+
+```text
+Total fee: 0.0001 ZEC
+Transaction 1 of 1: fee 0.0001 ZEC, expires at height <height>
+  spend 3 ZEC from ironwood
+  pay 1 ZEC into ironwood to <Bob's address>, memo "Thanks, Bob"
+  change: 1.9999 ZEC into ironwood back to this wallet
+Send it? (yes/no)
+```
+
+That's the payment from [Transactions](/docs/learn/transactions#alices-payment-assembled). One note in, two notes out: 1 ZEC for Bob and 1.9999 ZEC back to Alice. The fee follows the ZIP 317 rule; one spend and two outputs make two logical actions at 5,000 zatoshis each, which is 0.0001 ZEC. [Transactions](/docs/learn/transactions#fees) works through it.
+
+If Alice says no, we abandon the proposal. That releases the notes it locked so a later payment can use them. Abandoning works for a proposal that hasn't been built yet. Once signed bytes exist it can refuse, because abandoning is not a way to take back a transaction. An abandoned key can't be used to spend again, so Alice's next attempt needs a new `PAYMENT_ID`.
+
+## Sending it
+
+Alice said yes. Add Listing 5.
+
+```ts title="Listing 5"
+    const pending = await wallet.send({ proposal });
+    const sent = await pending.snapshot();
+    console.log('payment txid', sent.steps[0]?.txid);
+```
+
+`send` carries out exactly the proposal Alice reviewed. It builds the transaction, proves it, has her signer sign it, records the finished bytes in the wallet's database, and only then hands them to lightwalletd. We pass the proposal object just as `propose` returned it. It's tied to this wallet, so it can't be rebuilt from saved JSON, and nothing about it can be changed between review and sending.
+
+When `send` returns, the transaction has been submitted. It hasn't been mined, and we mustn't tell Alice it's done. The `PendingPayment` it returns is our handle on the payment from here on, and its snapshot already knows the transaction ID.
+
+## Waiting for confirmation
+
+One last helper. Put Listing 6 above `main`, and import the `PendingPayment` and `WalletClient` types.
+
+```ts title="Listing 6"
+async function waitForConfirmation(wallet: WalletClient, pending: PendingPayment) {
+  const stop = new AbortController();
+  const watching = (async () => {
+    for await (const _status of wallet.watchSync({ signal: stop.signal })) { /* keep scanning */ }
+    throw new Error('Sync watcher ended before confirmation');
+  })();
+  const waiting = pending.wait({ confirmations: 3, timeoutMs: 900_000, signal: stop.signal });
+  try {
+    return await Promise.race([watching, waiting]);
+  } finally {
+    stop.abort();
+    await Promise.allSettled([watching, waiting]);
+  }
+}
+```
+
+Why two things at once? `pending.wait()` watches the payment, but it only looks at what the wallet already knows. It doesn't fetch new blocks. So while we wait, we keep the wallet syncing with `watchSync()`, and whichever finishes first ends the race. If the watcher ever stops on its own, that's an error, because nothing would be scanning any more. When we're done, either way, we abort both and let them settle.
+
+Finally, call it at the end of the `try` block:
+
+```ts title="Listing 7"
+    await waitForConfirmation(wallet, pending);
+    console.log('confirmed');
+```
+
+Run the whole thing with all three variables set:
+
+```sh
+ALICE_PHRASE="$(cat alice-phrase.txt)" BOB_ADDRESS='...' PAYMENT_ID='alice-pays-bob-1' node alice.ts
+```
+
+After the review and your `yes`, it prints the payment's transaction ID, and once the transaction has three confirmations, `confirmed`. On Bob's side, nothing special happens. His wallet's next sync finds the 1 ZEC note, the same way Alice's found her 3 ZEC.
+
+<Callout type="error" title="After a failure, never pay again">
+  If anything throws after `send` has started, the payment may already be on its way. Don't run it again with a new `PAYMENT_ID`, and don't build a replacement. A timeout in `wait` only stops the waiting; it doesn't cancel the payment or release Alice's notes. Continue the recorded payment instead, as [When things go wrong](/docs/tools/zcashjs/operations-and-errors) shows.
+</Callout>
+
+<Accordions>
+<Accordion title="The whole program">
+
+```ts title="alice.ts"
+import { createInterface } from 'node:readline/promises';
+import { createWalletClient, formatZec, parseZec } from '@zcashlabs/zcash.js';
+import type {
+  MemorySigner, PendingPayment, Proposal, SignerBinding, WalletClient,
+} from '@zcashlabs/zcash.js';
+
+// rc.1 returns every reviewed memo as bytes, including text memos.
+function showMemo(bytes: Uint8Array): string {
+  try {
+    const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes).replace(/\0+$/, '');
+    return JSON.stringify(text); // quotes and escapes newlines and control characters
+  } catch {
+    const hex = Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+    return `raw bytes 0x${hex}`;
+  }
+}
+
+function describe(proposal: Proposal): string[] {
+  const lines = [`Total fee: ${formatZec(proposal.totalFee)} ZEC`];
+  for (const step of proposal.steps) {
+    lines.push(`Transaction ${step.index + 1} of ${proposal.steps.length}: fee ${formatZec(step.fee)} ZEC, expires at height ${step.expiryHeight}`);
+    for (const input of step.inputs) lines.push(`  spend ${formatZec(input.value)} ZEC from ${input.pool}`);
+    for (const output of step.outputs) {
+      const amount = `${formatZec(output.amount)} ZEC into ${output.pool}`;
+      if (output.kind === 'payment') {
+        const m = output.memo;
+        const memo = m === null ? '' : `, memo ${m.bytes !== undefined ? showMemo(m.bytes) : JSON.stringify(m.text)}`;
+        lines.push(`  pay ${amount} to ${output.address}${memo}`);
+      } else {
+        // Change goes back to this wallet; its address can be null here.
+        lines.push(`  ${output.kind}: ${amount} back to this wallet`);
+      }
+    }
+  }
+  return lines;
+}
+
+async function waitForConfirmation(wallet: WalletClient, pending: PendingPayment) {
+  const stop = new AbortController();
+  const watching = (async () => {
+    for await (const _status of wallet.watchSync({ signal: stop.signal })) { /* keep scanning */ }
+    throw new Error('Sync watcher ended before confirmation');
+  })();
+  const waiting = pending.wait({ confirmations: 3, timeoutMs: 900_000, signal: stop.signal });
+  try {
+    return await Promise.race([watching, waiting]);
+  } finally {
+    stop.abort();
+    await Promise.allSettled([watching, waiting]);
+  }
+}
+
+async function main() {
+  const phrase = process.env.ALICE_PHRASE;
+  if (!phrase) throw new Error('Set ALICE_PHRASE to a test phrase');
+  const mnemonic = new TextEncoder().encode(phrase);
+
+  const wallet = await createWalletClient('https://testnet.zec.rocks:443', {
+    network: 'testnet',
+    storage: { kind: 'node-filesystem', path: './alice-wallet' },
+  });
+  let signer: MemorySigner | undefined;
+  let binding: SignerBinding | undefined;
+  const sync = async () => {
+    for await (const status of wallet.watchSync()) {
+      const work = status.workEstimate;
+      if (work !== null && work.total !== null && work.total > 0n) {
+        console.log(`${work.completed * 100n / work.total}% scanned`);
+      }
+      if (status.targetReached) return;
+    }
+    throw new Error('Sync stopped before the tip');
+  };
+
+  try {
+    await sync();
+    let alice = (await wallet.accounts.list()).find(account => account.name === 'Alice');
+    if (alice === undefined) {
+      const created = await wallet.accounts.create({ mnemonic, name: 'Alice' });
+      alice = created.account;
+      signer = created.signer;
+    } else {
+      signer = await wallet.accounts.restoreSigner({ accountId: alice.id, mnemonic });
+    }
+    binding = await wallet.accounts.attachSigner({ accountId: alice.id, signer });
+    if (binding.state !== 'ready') throw new Error('Alice cannot sign yet');
+
+    const request = { format: 'unified', transparent: 'omit', sapling: 'omit', ironwood: 'require' } as const;
+    const address = await wallet.addresses.current({ accountId: alice.id, request })
+      ?? (await wallet.addresses.next({ accountId: alice.id, request })).address;
+    console.log('Alice receives at', address);
+
+    await sync();
+    const { amounts } = await wallet.getBalance({ accountId: alice.id });
+    if (amounts === null) {
+      console.log('Balance unavailable');
+      return;
+    }
+    console.log('total', formatZec(amounts.total));
+    console.log('spendable', formatZec(amounts.ironwood.spendable));
+    if (amounts.unsupportedLegacy !== null) {
+      console.log('Part of the total is legacy Orchard funds this wallet cannot send');
+    }
+
+    const bobAddress = process.env.BOB_ADDRESS;
+    const paymentId = process.env.PAYMENT_ID;
+    if (!bobAddress || !paymentId) return;
+
+    const proposal = await wallet.propose({
+      accountId: alice.id,
+      to: bobAddress,
+      amount: parseZec('1'),
+      memo: { text: 'Thanks, Bob' },
+      idempotencyKey: paymentId,
+    });
+
+    for (const line of describe(proposal)) console.log(line);
+    const prompt = createInterface({ input: process.stdin, output: process.stdout });
+    const answer = await prompt.question('Send it? (yes/no) ');
+    prompt.close();
+    if (answer !== 'yes') {
+      await wallet.operations.abandon({ operationId: proposal.operationId });
+      return;
+    }
+
+    const pending = await wallet.send({ proposal });
+    const sent = await pending.snapshot();
+    console.log('payment txid', sent.steps[0]?.txid);
+    await waitForConfirmation(wallet, pending);
+    console.log('confirmed');
+  } finally {
+    mnemonic.fill(0);
+    try { await binding?.dispose(); }
+    finally {
+      try { await wallet.close(); }
+      finally { await signer?.dispose(); }
+    }
+  }
+}
+
+main().catch(console.error);
+```
+
+</Accordion>
+<Accordion title="Going further: when propose says SYNC_REQUIRED" id="the-whole-flow">
+
+`targetReached` is the first check, not a guarantee. Under the default freshness rule, rc.1 also wants a complete scan, zero blocks of lag and no enhancement work waiting, and a new block can arrive between our sync and `propose`. If `propose` fails with `SYNC_REQUIRED`, sync and propose again with the same intent and key. This helper does that once:
+
+```ts title="synced-propose.ts"
+import { isZcashError } from '@zcashlabs/zcash.js';
+import type { Proposal, SendIntent, WalletClient } from '@zcashlabs/zcash.js';
+
+export async function syncedPropose(wallet: WalletClient, intent: SendIntent): Promise<Proposal> {
+  for (let attempt = 0; ; attempt++) {
+    const synced = await wallet.sync();
+    if (!synced.targetReached) throw new Error('Sync stopped before reaching its target');
+    try {
+      return await wallet.propose(intent);
+    } catch (error) {
+      // A new block or pending enhancement can make the wallet stale again: sync and retry once.
+      if (attempt === 0 && isZcashError(error) && error.code === 'SYNC_REQUIRED') continue;
+      throw error;
+    }
+  }
+}
+```
+
+Only `propose` is retried here, never `send`. With `freshness.mode: 'catch-up'` in the policy, `propose` may run sync passes itself, and then it does make network requests.
+
+</Accordion>
+<Accordion title="Going further: when the tip moves during send" id="3-sign-and-submit">
+
+If the chain tip moved while the wallet was proving, `send` refreshes its scan before submitting. It never rebuilds or re-signs the bytes. If the tip keeps moving, `send` fails with `SYNC_REQUIRED` and attaches `operationId` and `paymentState`. At that point the transaction is signed but not submitted, and its notes stay locked. Don't treat it as unsent: sync, then call `wallet.broadcast({ operationId })` to submit the same bytes.
+
+If only `wait` timed out, the payment still exists. Wait on the same handle again, or get it back with `wallet.operations.resume({ operationId: pending.operationId })`. A real app also writes the payment down as it goes: the full intent before `propose`, `proposal.operationId` right after it, and the approval right after Alice says yes. [When things go wrong](/docs/tools/zcashjs/operations-and-errors#continue-a-recorded-payment) shows why each of those matters.
+
+</Accordion>
+<Accordion title="Going further: other ways to pay">
+
+Pass `payments: [...]` instead of `to` and `amount` to pay several recipients at once, and `maxFee` to cap the fee. For a flow with no human in it, `wallet.send({ accountId, to, amount, idempotencyKey })` plans and sends in one call, with no review step.
+
+Spending Sapling funds needs a policy with `sapling` in `spendPools`, and any payment from or to Sapling needs the Sapling proving parameters, which rc.1 ships in the package. See [A wallet and an account](/docs/tools/zcashjs/open-wallet#proving-parameters).
+
+</Accordion>
+<Accordion title="Going further: shielding transparent funds" id="shield-transparent-funds">
+
+Shielding moves transparent funds into a shielded pool. The default policy refuses transparent inputs, so open the wallet with a policy that allows the account's own transparent funds and keeps change in Ironwood:
+
+```ts title="shield-policy.ts"
+import { createWalletClient, parseZec } from '@zcashlabs/zcash.js';
+import type { WalletStorage } from '@zcashlabs/zcash.js';
+
+export function openForShielding(endpoint: string, storage: WalletStorage) {
+  return createWalletClient(endpoint, {
+    network: 'testnet', storage,
+    transactionPolicy: {
+      spendPools: ['transparent', 'ironwood'], transparent: 'allow-owned', changePool: 'ironwood',
+      feeRule: 'zip317-standard',
+      confirmations: { trusted: 3, untrusted: 3, allowZeroConfirmationShielding: false },
+      expiry: { kind: 'offset', blocks: 80 }, lockExpiryBlocks: 20,
+      shieldingThreshold: parseZec('0.0001'),
+      freshness: { mode: 'require-synced', maxLagBlocks: 0 },
+    },
+  });
+}
+```
+
+Fund an address from `request: { format: 'transparent' }`, sync, then shield:
+
+```ts title="shield.ts"
+import { parseZec } from '@zcashlabs/zcash.js';
+import type { AccountRecord, WalletClient } from '@zcashlabs/zcash.js';
+
+export async function shield(wallet: WalletClient, account: AccountRecord, requestId: string) {
+  const pending = await wallet.shield({
+    accountId: account.id,
+    toPool: 'ironwood',
+    threshold: parseZec('0.001'),
+    idempotencyKey: requestId,
+  });
+  return pending.snapshot();
+}
+```
+
+With nothing eligible, `shield` fails with `NOTHING_TO_SHIELD`; don't turn that into a zero-value success. To review a shield first, call `wallet.propose({ kind: 'shield', ... })` and then `send({ proposal })`, just as for a payment. Shielding hides future spending, but it can't hide the transparent history that came before it; see [Privacy model](/docs/learn/privacy-model).
+
+</Accordion>
+</Accordions>
+
+## Summary
+
+Alice paid Bob. We split the payment into a plan and its execution, showed Alice every detail of the plan, escaped anything a sender could use to mislead her, and sent exactly what she approved. We named the payment with a key so a retry finds it instead of repeating it, and we treated "sent" and "confirmed" as two different moments, keeping the wallet syncing while we waited.
+
+Next: [When things go wrong](/docs/tools/zcashjs/operations-and-errors) covers what to do when a payment fails halfway.
+
+<Accordions>
+<Accordion title="Sources">
+- Proposals, review fields and memos as bytes in rc.1: zcash.js `docs/api/proposals.md`; rc.1 `dist/src/wallet/proposals.js`.
+- `send`, `wait` and confirmation: `docs/api/send-shield.md` and `docs/api/examples/confirmation.ts`.
+- The review output is derived from Listing 2 and the fee rule, not run. Fee: [ZIP 317](https://zips.z.cash/zip-0317).
+- Shielding and policies: `docs/api/send-shield.md`.
+</Accordion>
+</Accordions>

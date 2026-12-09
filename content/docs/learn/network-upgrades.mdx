@@ -1,0 +1,73 @@
+---
+title: Network upgrades
+description: How the Zcash protocol changes, how the pools got here, and what NU6.3 and NU7 changed.
+---
+
+Suppose Alice signed her payment yesterday, shortly before NU7 activated, and her wallet held it to send later. Today the node rejects the same bytes. Nothing about her note, her keys or Bob's address has changed. So what did?
+
+The rules did. In this last chapter we'll see how Zcash changes its rules, what that does to a payment that's already signed, and how the pools came to be the way we found them in the first chapter.
+
+## Yesterday's payment
+
+Remember the consensus branch ID in Alice's transaction header. It names the set of rules the transaction was built for, and her signatures commit to it, as we saw in [Transactions](/docs/learn/transactions#branch-ids-bind-a-transaction-to-an-upgrade). Her wallet signed under NU6.3's branch ID. Once NU7 activated, the network expected NU7's branch ID, so her transaction became invalid.
+
+The fix is for her wallet to notice, rebuild the same payment for the NU7 branch, and sign it again. That works because v6 is still valid under NU7. A v4 transaction couldn't be fixed that way, because NU7 made the v4 format invalid altogether, and a Sprout spend has no format left to be rebuilt in.
+
+## How an upgrade works
+
+Zcash changes its consensus rules through scheduled network upgrades. Each upgrade activates at a fixed block height and has its own branch ID. From that height on, every node that has upgraded enforces the new rules. A node that hasn't upgraded can no longer follow the chain: depending on the software, it stops, loses its peers, or follows an incompatible branch. Each upgrade is described by a deployment ZIP that lists its constants and the ZIPs it activates.
+
+<UpgradeTimeline />
+
+Your SDK picks the branch ID from the target height, so it needs to know the activation heights of every network you support. You can test Alice's situation on Regtest, a private local chain where you choose those heights: schedule NU7 a few blocks ahead, have your app sign a payment before it activates, and check that it rebuilds the payment afterward. [Networks and constants](/docs/reference/networks-and-constants#regtest-heights) shows how to set Zakura's heights, and [Thus Spoke Zakura](/docs/tools) lets you move NU7 with `--nu7-height`.
+
+## How the pools got here
+
+In [Value pools](/docs/learn/value-pools) we met five pools in five different states. Each of those states was set by an upgrade, and each new shielded pool exists to fix something about the one before.
+
+<PoolTimeline />
+
+Zcash launched with the transparent pool and Sprout, the first shielded pool. Sprout's original proof system had a bug that left it open to counterfeiting, and it was fixed by switching Sprout to a different proof system. The Sapling upgrade in 2018 added a new shielded pool with the key structure we met in [Keys and addresses](/docs/learn/keys-and-addresses): full and incoming viewing keys, and diversified addresses. Canopy, in 2020, stopped new value from entering Sprout.
+
+NU5, in 2022, added Orchard. Its proofs use Halo 2, which needs no trusted setup, and it introduced the Action. Then a soundness flaw was found in Orchard, and NU6.2 fixed it in 2026. The turnstile kept the total supply bounded, but it couldn't vouch for each note inside Orchard, and a large share of all ZEC was in Orchard at the time. So, to restore confidence in the supply, NU6.3 closed Orchard to new value and opened Ironwood, a fresh pool on the same protocol whose balance started at zero. Ironwood came with the v6 format, and its notes use a format that supports quantum recovery. `zcashd` didn't implement NU6.3, so from then on the full validators are nodes descended from Zebra.
+
+Finally, NU7 made v4 transactions invalid. Sprout transfers can only be written in v4, so Sprout funds can no longer be spent. They aren't burned, and the ZIP leaves room to turn spending back on, without promising it.
+
+## Faster blocks
+
+NU7 also cut the target block spacing from 75 seconds to 25. Blocks don't arrive on a schedule, but on average there are now three times as many, and anything in your app that turns blocks into time needs updating: confirmation targets, expiry windows, blocks-per-day estimates and sync-progress displays. A day is now about 3,456 blocks at the target spacing, up from about 1,152. That's why the recommended expiry went from 40 blocks to 120, to keep roughly the same 50-minute window. NU7 also limited how much shielded work a block can hold and changed where fees go, both covered below.
+
+<Accordions>
+<Accordion title="Going further: NU7's shielded limits">
+Each block has a shared budget of 330 units. Every Orchard or Ironwood Action, and every Sapling spend or output, uses one unit. On top of that, each pool has its own ceiling: 330 Orchard Actions, 330 Ironwood Actions, and 300 Sapling spends plus outputs. So a block with 300 Sapling spends and outputs has room for only 30 Orchard and Ironwood Actions combined. The limits bound the worst-case shielded data a light client has to download per block.
+</Accordion>
+<Accordion title="Going further: the Network Sustainability Mechanism">
+Since NU7, 60% of each block's total fees, rounded down, are removed from circulation and go to the Network Sustainability Mechanism. The miner gets the rest. The mechanism keeps a public balance and can later issue value removed this way, or value that miners left unclaimed before ZIP 236, so the supply cap doesn't change. It adds no transaction-level data. ZIP 259 lists NU7's other changes, including the subsidy and funding changes.
+</Accordion>
+<Accordion title="Going further: the history in detail">
+Sprout's JoinSplit transfers were proved with BCTV14, whose bug was fixed by switching to Groth16; ZIP 224 recounts this. Sapling uses Groth16 over BLS12-381, with the Jubjub curve inside the circuit. Groth16 needs a trusted setup, parameters with hidden structure that could be used to forge proofs if known, and Sapling's were generated in a multi-party ceremony. Orchard and Ironwood use Halo 2 over the Pallas and Vesta curves.
+
+Ironwood was created at Mainnet height 3,428,143 in July 2026. Its notes use lead byte `0x03`, defined by ZIP 2005. If discrete logarithms are ever broken, a future recovery protocol could let owners reclaim Ironwood funds, which funds in Sprout, Sapling or Orchard couldn't. ZIP 2005 doesn't by itself make Zcash secure against quantum attackers.
+
+Moving funds out of Orchard is described by ZIP 318, a draft: split notes into standard denominations, then send scheduled, pre-signed transfers to the user's own internal Ironwood address. It forbids offering migration into Sapling.
+</Accordion>
+<Accordion title="Going further: heights, branch IDs and Testnet">
+NU6.3 activated on Mainnet at height 3,428,143 and NU7 at 3,543,405, on 6 November 2026. On Testnet they activated at 4,134,000 and 4,465,026. NU8 isn't scheduled, and its deployment ZIP is a draft. Proposals for it, such as closing Sapling to new value, would change what your wallet may do. [Networks and constants](/docs/reference/networks-and-constants#network-upgrades-branch-ids-and-heights) lists every upgrade's heights and branch ID.
+</Accordion>
+</Accordions>
+
+## Summary
+
+Zcash changes through network upgrades that activate at fixed heights, each with its own branch ID. That's why Alice's signed payment had to be rebuilt after NU7. The same upgrades shaped the pools: Sprout was closed and then frozen, Sapling is still open, and Orchard was closed to new value at NU6.3 in favor of Ironwood, a fresh pool on the same protocol. NU7 cut the target block spacing to 25 seconds and retired v4.
+
+That's the whole model, from the pool Alice's note lives in to the rules that govern it. Now let's put it to work: [Build with Zcash](/docs/build).
+
+<Accordions>
+<Accordion title="Sources">
+- Deployment ZIPs: NU6.2 [ZIP 257](https://zips.z.cash/zip-0257), NU6.3 [ZIP 258](https://zips.z.cash/zip-0258), NU7 [ZIP 259](https://zips.z.cash/zip-0259), NU8 [ZIP 280](https://zips.z.cash/zip-0280) (Draft). [ZIPs by topic](/docs/reference/zips) lists the rest.
+- Ironwood and v6: [ZIP 229](https://zips.z.cash/zip-0229). Quantum recoverability: [ZIP 2005](https://zips.z.cash/zip-2005). Same-receiver Actions: [ZIP 2006](https://zips.z.cash/zip-2006). Fees: [ZIP 317](https://zips.z.cash/zip-0317).
+- Sprout: [ZIP 211](https://zips.z.cash/zip-0211), [ZIP 224](https://zips.z.cash/zip-0224), [ZIP 2003](https://zips.z.cash/zip-2003).
+- NU7: shielded limits and expiry [ZIP 218](https://zips.z.cash/zip-0218), fee removal [ZIP 235](https://zips.z.cash/zip-0235). Closing Sapling: [ZIP 219](https://zips.z.cash/zip-0219) (Draft). Orchard migration: [ZIP 318](https://zips.z.cash/zip-0318) (Draft).
+- Regtest heights: Zakura's config and the [Thus Spoke Zakura](/docs/tools) CLI.
+</Accordion>
+</Accordions>

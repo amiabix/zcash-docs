@@ -1,0 +1,302 @@
+---
+title: API reference
+description: Every public export of @zcashlabs/zcash.js 1.0.0-rc.1, grouped by job, with defaults, error codes, platform requirements and rc.2 differences for lookup.
+---
+
+This page is for looking things up. It lists what `@zcashlabs/zcash.js` exports, grouped by job, with the chapter that shows each one in use, followed by the defaults, error codes, sandbox controls, platform requirements and rc.2 differences that the chapters mention. It's a map, not the full type surface: your editor reads the complete declarations from the installed package, in `dist/src/index.d.ts` and `dist/src/types.d.ts`. In the repository, the source of truth is `src/index.ts`.
+
+Everything here is in `1.0.0-rc.1` unless marked rc.2 only.
+
+## Networks, amounts and identifiers
+
+| Export | Kind | Does | Guide |
+| --- | --- | --- | --- |
+| `defineNetwork(preset \| definition)` | async function | Validates and registers a `Network`. No argument means mainnet | [Getting started](/docs/tools/zcashjs/getting-started#networks) |
+| `encodeNetworkParameters(params)` | function | Encodes a typed activation schedule for `defineNetwork` | [Getting started](/docs/tools/zcashjs/getting-started#networks) |
+| `getConsensusContext({ network, targetHeight })` | function | Derives the consensus branch for a height. No network request | [Signing somewhere else](/docs/tools/zcashjs/signing-and-pczt#inspect-pczt-bytes-on-their-own) |
+| `parseZec(text)`, `formatZec(zat)` | functions | Exact ZEC string to `bigint` zatoshis and back | [Getting started](/docs/tools/zcashjs/getting-started#amounts) |
+| `txId`, `blockHash` | functions | Validate display-order hex identifiers | [Getting started](/docs/tools/zcashjs/getting-started#identifiers) |
+| `accountIndex`, `diversifierIndex` | functions | Validate a ZIP 32 account index and an address index | [Getting started](/docs/tools/zcashjs/getting-started#identifiers) |
+
+## Reading the chain
+
+| Export | Kind | Does | Guide |
+| --- | --- | --- | --- |
+| `createPublicClient(url, options?)` | async factory | JSON-RPC client. The object form `({ network, transport, observation })` is synchronous | [Reading the chain](/docs/tools/zcashjs/chain-queries#asking-a-full-node) |
+| `httpTransport(url, overrides?)` | function | Bounded HTTP transport for JSON-RPC | [Getting started](/docs/tools/zcashjs/getting-started#networks) |
+| `readGenesisHash(transport)` | async function | Reads `getblockhash(0)` before a network exists | [Getting started](/docs/tools/zcashjs/getting-started#networks) |
+| `createLightClient(url, options?)` | async factory | lightwalletd client. The object form `({ network, transport })` is synchronous | [Reading the chain](/docs/tools/zcashjs/chain-queries#streaming-blocks) |
+| `grpc(url, options)` | function | gRPC transport: native on Node, gRPC-Web in browsers or with a `fetch` | [Reading the chain](/docs/tools/zcashjs/chain-queries#streaming-blocks) |
+
+| Public client methods | Light client methods |
+| --- | --- |
+| `getTip` | `getTip`, `getServerInfo` |
+| `getBlock`, `getBlockHeader` | `streamCompactBlocks` |
+| `getTransaction`, `getTransactionStatus` | `getTransaction` |
+| `getUtxos` | `getAddressUtxos`, `getAddressBalance` |
+| `getTreeState`, `getSubtreeRoots` | `getTreeState`, `getSubtreeRoots` |
+| `watchTransaction`, `waitForTransaction` | `streamAddressTransactions`, `streamMempool` |
+| `broadcastTransaction` | `broadcastTransaction` |
+
+Transaction statuses are `notSeen`, `mempool`, `mined`, `offMainChain` and `unknown`. Raw broadcast outcomes are `acknowledged`, `rejected` and `unknown`.
+
+## Wallets
+
+| Export | Kind | Does | Guide |
+| --- | --- | --- | --- |
+| `createWalletClient(url, options)` | async factory | Opens a wallet with endpoint defaults. The object form takes explicit `light`, `broadcaster`, `transactionPolicy` | [A wallet and an account](/docs/tools/zcashjs/open-wallet) |
+| `createZcashClient({ public, light, wallet })` | function | Groups existing clients and checks they share a network | [zcash.js](/docs/tools/zcashjs) |
+| `resolveBirthday({ light, firstScanHeight })` | async function | Builds a scan checkpoint from a height | [A wallet and an account](/docs/tools/zcashjs/open-wallet#recover-an-existing-mnemonic) |
+| `nativeProving({ directory })` | function | React Native proving options for a parameter directory | [Shipping a wallet](/docs/tools/zcashjs/shipping#react-native) |
+| `downloadProvingParameters({ directory, fetch?, baseUrl? })` | async function | Downloads and verifies Sapling parameters into a directory. React Native; rc.2 also Node | [Shipping a wallet](/docs/tools/zcashjs/shipping#react-native) |
+| `downloadedProving(options?)`, `packagedProving(params)` | functions | rc.2 only. Sapling parameters downloaded on first use, or from `@zcashlabs/zcash.js-sapling-params` | [A wallet and an account](/docs/tools/zcashjs/open-wallet#proving-parameters) |
+
+### WalletClient
+
+| Group | Members | Guide |
+| --- | --- | --- |
+| Properties | `network`, `recovery` (startup report) | [When things go wrong](/docs/tools/zcashjs/operations-and-errors) |
+| `accounts` | `create`, `import`, `list`, `get`, `remove`, `restoreSigner`, `attachSigner`, `detachSigner` | [A wallet and an account](/docs/tools/zcashjs/open-wallet#creating-alices-account) |
+| `addresses` | `next`, `current`, `at`, `list` | [A wallet and an account](/docs/tools/zcashjs/open-wallet#an-address-for-alice) |
+| Sync | `sync`, `watchSync`, `getSyncStatus`, `rewind` | [Syncing and balances](/docs/tools/zcashjs/sync) |
+| Queries | `getBalance`, `getHistory`, `getTransaction`, `listNotes`, `listUtxos` | [Syncing and balances](/docs/tools/zcashjs/sync#reading-the-balance) |
+| Planning | `propose` | [Paying Bob](/docs/tools/zcashjs/send-and-shield#planning-the-payment) |
+| Execution | `send`, `shield` | [Paying Bob](/docs/tools/zcashjs/send-and-shield) |
+| Stages | `build`, `prove`, `sign`, `finalize` | [Signing somewhere else](/docs/tools/zcashjs/signing-and-pczt) |
+| `pczt` | `export`, `import` | [Signing somewhere else](/docs/tools/zcashjs/signing-and-pczt#a-signer-you-carry-bytes-to) |
+| Submission | `broadcast({ operationId })` | [Paying Bob](/docs/tools/zcashjs/send-and-shield#3-sign-and-submit) |
+| `operations` | `list`, `get`, `resume`, `abandon` | [When things go wrong](/docs/tools/zcashjs/operations-and-errors#finding-the-record) |
+| Private retrieval | `privateStatus`, `recoverReceivers` | [Shipping a wallet](/docs/tools/zcashjs/shipping#private-retrieval-pir) |
+| Lifetime | `close` | [When things go wrong](/docs/tools/zcashjs/operations-and-errors#cancel-and-close) |
+
+A `PendingPayment` has `operationId`, `snapshot()`, `events()`, `broadcast()` and `wait()`. A payment's `phase` is one of `proposed`, `awaitingAuthorization`, `building`, `ready`, `observing`, `needsAttention`, `complete` or `abandoned`.
+
+### Main option types
+
+| Type | Used by | Key fields |
+| --- | --- | --- |
+| `WalletEndpointOptions` | `createWalletClient(url, …)` | `network`, `storage`, `transportOptions`, `confirmations`, `observation`, `recovery`, `transactionPolicy`, `proving`, `runtime`, `pir` |
+| `WalletOptions` | `createWalletClient({ … })` | the above plus `light`, `broadcaster` |
+| `WalletStorage` | both | `node-filesystem`, `browser-opfs`, `native-filesystem` (each with optional `encryptionKey`), `memory` |
+| `TransactionPolicy` | both | `spendPools`, `transparent`, `changePool`, `feeRule`, `confirmations`, `expiry`, `lockExpiryBlocks`, `shieldingThreshold`, `freshness` |
+| `RecoveryPolicy` | both | `mode: 'offline'`, or `'online'` with `timeoutMs` and optional `rebroadcast` |
+| `PirOptions` | both | `status`, `receiver`, `enhance` (each `{ origin }`), `fetch`, `timeoutMs` |
+| `SendIntent` | `propose`, `send` | `accountId`, `to` + `amount` + `memo`, or `payments`; `idempotencyKey`, `maxFee` |
+
+### Wallet defaults
+
+The endpoint form's defaults in rc.1:
+
+| Setting | Default |
+| --- | --- |
+| Network | Mainnet. Pass `network: 'testnet'` for testnet |
+| Storage | None: you must choose one |
+| Scanning and submission | A light client on the endpoint you pass |
+| Confirmations | 3 trusted, 3 untrusted, no zero-confirmation shielding |
+| Observation | Poll every 5 seconds, buffer up to 16 updates |
+| Spending and change | Ironwood only; transparent inputs disallowed |
+| Fee rule | `zip317-standard` |
+| Transaction expiry | 80 blocks after the proposal's target height |
+| Proposal lock expiry | 20 blocks |
+| Shielding threshold | 10,000 zatoshis |
+| Freshness | Wallet must be synced, zero blocks of lag |
+| Startup recovery | Offline: reconcile local records, no network pass, no rebroadcast |
+| Proving | rc.1: the Sapling parameters bundled in the package, loaded on demand |
+| Engine queue | `runtime.maxQueuedJobs`: 8 in rc.1, 64 in rc.2 |
+| Request limits | 30-second deadline per request, two read attempts 500 ms apart, 4 MiB responses |
+
+The component form, `createWalletClient({ … })`, fills in nothing:
+
+- Supplying `light` enables scanning, and also the default 15-second online startup pass unless you pass `recovery: { mode: 'offline' }`.
+- To plan a payment, also supply `transactionPolicy`.
+- To submit one, supply `broadcaster`.
+
+### Storage kinds
+
+| Environment | Storage |
+| --- | --- |
+| Node | `{ kind: 'node-filesystem', path: './my-wallet' }`, qualified on Linux with `/usr/bin/flock` |
+| Browser | `{ kind: 'browser-opfs', name: 'my-wallet' }` in a secure context |
+| React Native | `{ kind: 'native-filesystem', path: '/absolute/app/path/my-wallet' }` |
+| Disposable session | `{ kind: 'memory' }` |
+
+### Address requests
+
+| Request | Receivers |
+| --- | --- |
+| `{ format: 'transparent' }` | One transparent (P2PKH) address |
+| `{ format: 'unified' }` | Every receiver the account has: transparent, Sapling and Ironwood for a mnemonic account |
+| `{ format: 'unified', transparent, sapling, ironwood }` | Exactly what you ask: each is `'require'` or `'omit'` (`transparent` also takes `'allow'`), and at least one of `sapling` or `ironwood` must be `'require'` |
+
+| Method | Writes? | Does |
+| --- | --- | --- |
+| `next({ accountId, request })` | Yes | Allocates the next address and records that it was shown |
+| `current({ accountId, request })` | No | Returns the current address, or `null` |
+| `at({ accountId, index, request })` | Yes | Exposes the address at an exact index |
+| `list({ accountId })` | No | Lists issued addresses |
+
+### Balance buckets
+
+| Field | Meaning |
+| --- | --- |
+| `total`, `uneconomic`, `observedTotal` | Account level; `observedTotal` is `total` plus `uneconomic` |
+| `transparent.regular`, `transparent.coinbase` | Transparent funds, with mining rewards kept apart |
+| `sapling`, `ironwood` | One set of buckets per pool |
+| `unsupportedLegacy` | `null`, or `{ kind: 'legacyOrchard', balance }`. Never sendable, whatever its buckets say |
+
+| Bucket | What it holds |
+| --- | --- |
+| `spendable` | Value a send can use now, if the policy spends this pool |
+| `locked` | Value held by a pending payment |
+| `changePendingConfirmation` | Change from your own payments, not yet confirmed |
+| `pendingSpendability` | Value not spendable yet. A view-only account reports everything here |
+| `uneconomic` | Reported apart from the account's `total` |
+
+## Keys, addresses and signing
+
+| Export | Kind | Does | Guide |
+| --- | --- | --- | --- |
+| `accountFromViewingKey({ network, format, encoded, enabledPools })` | async function | Standalone account descriptor from a UFVK or UIVK | [A wallet and an account](/docs/tools/zcashjs/open-wallet#viewing-keys-and-addresses-without-a-wallet) |
+| `viewing` | namespace | `export` (needs an acknowledgement), `toIncoming` | same |
+| `addresses` | namespace | `derive`, `find`, `decode`, `selectReceiver` | same |
+| `createCustomSigner(adapter)` | function | Wraps your own `Signer` implementation: `getCapabilities`, `getAccount`, `authorize`. Single-step proposals only | [Signing somewhere else](/docs/tools/zcashjs/signing-and-pczt#a-signer-as-a-function-call) |
+| `pczt` | namespace | `parse`, `inspect`, `serialize`, `combine`, `redact` | [Signing somewhere else](/docs/tools/zcashjs/signing-and-pczt#inspect-pczt-bytes-on-their-own) |
+
+## Errors
+
+| Export | Kind | Does | Guide |
+| --- | --- | --- | --- |
+| `isZcashError(value)` | function | Narrows to `ZcashError`: `code`, `stage`, `retryable`, `recovery`, `detail`, `operationId`, `paymentState` | [When things go wrong](/docs/tools/zcashjs/operations-and-errors#reading-an-error) |
+| `ErrorCode`, `ErrorInfo`, `ZcashError` | types | The fixed code list and error shape | same |
+
+| Field | Meaning |
+| --- | --- |
+| `code` | What failed, from a fixed list |
+| `stage` | Where: `validation`, `transport`, `storage`, `runtime`, `account`, `address`, `query`, `sync`, `proposal`, `authorization`, `proving`, `finalization`, `submission` or `observation` |
+| `retryable` | The same call may succeed if repeated. It is not permission to repeat a whole payment |
+| `recovery` | The next step the SDK expects (below) |
+| `operationId`, `paymentState` | Present when a recorded payment is involved. Never create a new payment; inspect that one |
+| `detail` | A fixed tag when one code groups several causes, for diagnostics |
+
+| `recovery` | What to do |
+| --- | --- |
+| `correct-input` | Fix the argument the call names, then call again |
+| `configure` | Fix configuration: endpoint, proving parameters, a limit |
+| `sync` | Sync, then repeat the call |
+| `reattach-signer` | Attach the signer the account needs, or retry after the signer refused |
+| `review-new-proposal` | The proposal is stale: propose again and have the user review again |
+| `resume-operation` | Continue that operation; do not start a new payment |
+| `reopen` | The wallet is unusable: open it again on the same storage |
+| `none` | Nothing to recover. Retry only if `retryable` is true |
+
+`reconcile-exact-bytes` and `restore` are reserved; the bundled runtime doesn't report them yet. The full code list is the `ErrorCode` type in the package. These are the codes you're most likely to meet:
+
+| Code | Typical response |
+| --- | --- |
+| `INVALID_ARGUMENT` | Correct the value or option |
+| `NETWORK_MISMATCH` | Check network, endpoint and runtime configuration |
+| `PROTOCOL_MISMATCH` | A response or stored record does not match the protocol; check the endpoint and `detail` |
+| `METHOD_NOT_SUPPORTED` | Use a server that implements the method |
+| `RUNTIME_UNAVAILABLE` | The engine, codec or native package is missing or failed |
+| `ENTROPY_UNAVAILABLE` | No secure randomness; fix the runtime |
+| `RESOURCE_LIMIT` | Reduce concurrent work or raise the budget |
+| `TRANSPORT_ERROR` | Server or network outage; retry if `retryable` |
+| `TIMEOUT`, `ABORTED` | Inspect progress and payment state before retrying |
+| `STORAGE_BUSY` | Another owner holds a lock; retry, or release the other owner |
+| `STORAGE_KEY_MISMATCH` | Open with the key, or no key, the wallet was created with |
+| `STORAGE_ERROR` | Storage failed or is damaged; restore or rebuild if it persists |
+| `STORAGE_QUOTA` | Free space, then reopen |
+| `MIGRATION_REQUIRED` | Written by a newer schema; use a matching SDK |
+| `WORKER_CRASHED`, `CLOSED` | Reopen the wallet; recover any retained operation |
+| `INVALID_MNEMONIC` | Check words, count and checksum |
+| `ACCOUNT_NOT_FOUND` | Use an ID from `accounts.list()` |
+| `ACCOUNT_KEY_MISMATCH` | Use the signer or phrase that belongs to the account |
+| `ACCOUNT_COLLISION` | The account already exists |
+| `ACCOUNT_BUSY` | Let the account's payment complete, or abandon it, then remove the account |
+| `RECEIVER_UNAVAILABLE` | Request other receivers |
+| `DISCOVERY_RANGE_UNSAFE` | Transparent gap limit reached; see [choosing receivers](/docs/tools/zcashjs/open-wallet#choose-receivers) |
+| `SYNC_REQUIRED` | Sync. If a signed payment exists, recover that operation instead of making a new one |
+| `INSUFFICIENT_FUNDS` | Reduce the amount, or wait for funds to confirm and sync |
+| `STALE_PROPOSAL` | Propose again and review again |
+| `INPUT_LOCKED` | Another operation holds an input; resolve it first |
+| `IDEMPOTENCY_CONFLICT` | The key belongs to another intent |
+| `FEE_LIMIT_EXCEEDED` | Review the fee; raise `maxFee` or reduce the payment |
+| `NOTHING_TO_SHIELD` | No eligible transparent funds |
+| `SIGNER_REQUIRED`, `SIGNER_REJECTED` | Attach the signer, then retry the same operation |
+| `PROVING_MATERIAL_REQUIRED`, `ASSET_UNAVAILABLE`, `ASSET_INTEGRITY` | Fix proving parameters |
+| `SUBMISSION_REJECTED` | Inspect the operation; do not blindly resend |
+| `SUBMISSION_UNKNOWN` | It may be on chain; reconcile before any retry |
+| `TRANSACTION_EXPIRED` | Reconcile the operation before any replacement |
+| `PAYMENT_BLOCKED` | A dependency is not ready; resume later |
+
+## Testing
+
+| Handle | What it does |
+| --- | --- |
+| `withTestTHS(callback, options?)` | Starts a fresh sandbox, runs the callback, always shuts down. `signal`, `timeoutMs` (default 180,000 per THS operation), `executable`, `runtimeDir` |
+| `createTestTHSClient(options?)` | Manual lifecycle: `start()`, `stop()` |
+| `config()` | Instance name, dashboard, RPC, lightwalletd and P2P endpoints, `network: 'regtest'`, `tls: false`, genesis hash |
+| `fundAddress(address, amountZatoshi, options?)` | Pays a unified or transparent Regtest address from THS's treasury: 1 to 500,000,000 zatoshis. Keys are 8 to 128 visible ASCII characters. Returns `{ address, amountZatoshi, idempotencyKey, txid, status }` |
+| `produceBlock(count)` | Mines 1 to 10,000 blocks and waits for settlement |
+| `reorg(depth, { keepTransactions? })` | Replaces 1 to 1,000 recent blocks, optionally re-including their transactions |
+| `rollback(depth)` | Removes 1 to 1,000 recent blocks with no replacement |
+| `rpc(method, params?)` | Calls a node RPC method directly; returns `unknown`. Not retried, not followed by settlement |
+| `waitUntilSettled()` | Waits for agreement after direct RPC changes |
+
+Guide: [Testing on Regtest](/docs/tools/zcashjs/testing).
+
+## Platforms
+
+| | Node | Browser | React Native |
+| --- | --- | --- | --- |
+| Runtime | Node `^22.23.4`, `^24.22.1` or `>=26.12.1` | ESM bundler with modern WebAssembly | New Architecture, Hermes, Metro |
+| Wallet engine | WebAssembly, worker threads | WebAssembly, dedicated workers | Native library from `@zcashlabs/zcash.js-native` |
+| Public queries | HTTP JSON-RPC | HTTP JSON-RPC with CORS | HTTP JSON-RPC |
+| Light queries | Native gRPC | gRPC-Web with CORS | rc.1: gRPC-Web with a supplied streaming `fetch`. rc.2 only: native gRPC |
+| Durable storage | `node-filesystem` on Linux with `/usr/bin/flock` | `browser-opfs` in a secure context | `native-filesystem` in app storage |
+| At-rest encryption | Yes | Yes | Yes |
+| Sapling parameters (rc.1) | In the package | Emitted by the bundler as assets | `nativeProving` directory, filled by `downloadProvingParameters`; see the rc.1 bug in [Shipping a wallet](/docs/tools/zcashjs/shipping#react-native) |
+
+Guide: [Shipping a wallet](/docs/tools/zcashjs/shipping).
+
+## rc.1 and rc.2
+
+| Area | rc.1 (published on `next`) | rc.2 (repository main, unpublished) |
+| --- | --- | --- |
+| Node `engines` | `^22.23.4 \|\| ^24.22.1 \|\| >=26.12.1` | `>=22.3.0`, with a `ZCASHJS_NODE_SECURITY` warning below the security floor |
+| Sapling parameters on Node and browsers | Bundled in the package | Downloaded on first Sapling proof, or from `@zcashlabs/zcash.js-sapling-params` |
+| React Native light client | gRPC-Web with a streaming `fetch` | Native gRPC in the native library |
+| React Native Sapling proving | Directory lost; `ASSET_UNAVAILABLE` possible | Fixed |
+| `@grpc/grpc-js` | Dependency | Optional |
+| `accounts.create` birthday | From the last completed sync only | Also accepts a `birthday` |
+| Busy testnet blocks near 4,683,842 and 4,688,444 | Sync stops with `RESOURCE_LIMIT` | Retries with smaller batches |
+| `sync({ target })` during another pass | Can fail with `STORAGE_BUSY` | Waits, then runs |
+| Compact block range over 1,024 | Allowed | `INVALID_ARGUMENT`, detail `RANGE_TOO_LARGE` |
+| Incomplete address request at run time | Type error only | Also `INVALID_ARGUMENT`, detail `ADDRESS_REQUEST_INCOMPLETE` |
+| Legacy Orchard buckets | `spendable` can be above 0 | Reported as `pendingSpendability` |
+| `runtime.maxQueuedJobs` | 8 | 64 |
+| Aborting a queued or running call | — | Queued calls fail at once; running calls get 50 ms |
+| `close()` | Drains at safe points | Settles within 30 seconds or rejects with `TIMEOUT` |
+| Idle signers | Keep the Node process alive | Released |
+| Voting errors | Not exported | `VotingError` and `isVotingError` |
+
+## Other entry points
+
+| Import | Exports | Notes |
+| --- | --- | --- |
+| `@zcashlabs/zcash.js/testing` | `withTestTHS`, `createTestTHSClient` | Node only. [Testing on Regtest](/docs/tools/zcashjs/testing) |
+| `@zcashlabs/zcash.js/grpc-node` | `createGrpcNodeTransport` | Node only. A lower-level byte transport; `grpc` covers ordinary use |
+| `@zcashlabs/zcash.js/engine-host` | `serveNativeWallet` | Lets a native engine in a browser worker serve a wallet passed as `runtime.engine` |
+| `@zcashlabs/zcash.js-native` | (loaded by the SDK) | React Native core. [Shipping a wallet](/docs/tools/zcashjs/shipping#react-native) |
+| `@zcashlabs/zcash.js-voting` | `createVoting`, `createRoundBuilder` (rc.2 adds `isVotingError`) | [Coin-holder voting](/docs/tools/zcashjs/shipping#coin-holder-voting) |
+| `@zcashlabs/zcash.js-sapling-params` | `saplingParams` | rc.2 only, unpublished |
+
+## Conventions
+
+- Amounts are `bigint` zatoshis. Heights are `number`.
+- Most async methods take an optional `signal`. Unknown option fields can reject.
+- Streams and watches must be consumed sequentially and closed: break the loop, call `return()`, or abort.
+- Results from servers carry `sourceId` and `observedAt`. They are evidence from that source, not a consensus verdict.
+- Handles you receive (signers, bindings, viewing handles, PCZT handles) are yours to `dispose()`.
+
+Back to: [zcash.js](/docs/tools/zcashjs).

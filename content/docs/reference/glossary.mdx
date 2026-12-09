@@ -1,0 +1,266 @@
+---
+title: Glossary
+description: Short, current definitions of the Zcash terms used across these docs, each linked to the page that explains it.
+---
+
+Zcash has a lot of vocabulary, and some older terms changed meaning after NU6.3 and NU7. Each entry here is a short definition written for the chain as it is today, with a link to the page that explains it properly. A few terms are marked historical: you'll meet them in old code, but you shouldn't build on them.
+
+## A
+
+### Action
+One transfer inside an Orchard or Ironwood bundle, with at most one spend and one output proven together. An Action with nothing to spend fills its spend side with a [dummy note](#dummy-note), as [Transactions](/docs/learn/transactions) shows.
+
+### Activation height
+The block height at which a [network upgrade](#network-upgrade-nu) takes effect on a given network. The block before it still follows the old rules; the heights are listed in [Networks and constants](/docs/reference/networks-and-constants#network-upgrades-branch-ids-and-heights).
+
+### Anchor
+The root of a pool's [note commitment tree](#note-commitment-tree) at some past block, which a shielded spend proves its note belongs to. In v6 transactions the anchor is part of the authorizing data, so a transaction can be [re-anchored](/docs/learn/notes-and-commitments) without changing its txid.
+
+## B
+
+### Birthday
+The block height where a wallet begins scanning for an account's notes, since nothing can have been sent to the account before it existed. When you restore an account, choose a height at or before its first possible payment, because a later one makes the wallet [miss funds](/docs/learn/nodes-and-light-clients).
+
+### Branch ID
+Short for consensus branch ID, a 32-bit value that names one network upgrade's rules, such as `0x77190ad9` for NU7. Signatures commit to it, so a transaction signed for one upgrade is [invalid](/docs/learn/transactions) after the next.
+
+### Bundle
+The part of a transaction that belongs to one pool: transparent, Sapling, Orchard or Ironwood. A [transaction](/docs/learn/transactions) includes only the bundles it uses.
+
+## C
+
+### Chain value pool
+The total value the chain records as held in one pool: transparent, Sprout, Sapling, Orchard, Ironwood, or the deferred development fund called the [lockbox](#lockbox). [Value pools](/docs/learn/value-pools) explains how these totals are tracked.
+
+### Change
+The value a transaction sends back to its sender, which wallets send to an [internal](#external-and-internal-scope) address. In our running example, Alice's change is 1.9999 ZEC.
+
+### Coinbase transaction
+The first transaction in each block, which pays out the block subsidy and fees; since NU6.3 it can pay transparent, Sapling or Ironwood outputs, but not Orchard. Its transparent outputs can be spent only after 100 blocks, while shielded coinbase notes have no consensus maturity rule, as [Value pools](/docs/learn/value-pools) explains.
+
+### Compact block
+A slimmed-down block that lightwalletd serves to wallets, carrying what they need to spot payments and spends but no proofs or memos. Other fields depend on the protocol version and the request: the lightwallet protocol zcash.js uses also defines transparent inputs and outputs, while `GetBlockRange` returns only [shielded data](/docs/learn/nodes-and-light-clients) by default.
+
+### Conventional fee
+The fee [ZIP 317](https://zips.z.cash/zip-0317) says wallets should pay: 5,000 zatoshis per [logical action](#logical-action), with a minimum of two. It's wallet guidance, not a consensus rule, and [Transactions](/docs/learn/transactions) shows it worked out.
+
+## D
+
+### Diversified address
+One of the many unlinkable shielded addresses that a single incoming viewing key can produce and recognize. Giving each payer a fresh one costs nothing extra to [scan](/docs/learn/keys-and-addresses).
+
+### Dummy note
+A zero-value note that a wallet makes up to fill an empty spend or output side of an Action or a Sapling description. On the chain it looks like a real note, which hides how many real inputs and outputs a transaction has, as [Nullifiers](/docs/learn/nullifiers#filling-empty-slots) explains.
+
+## E
+
+### Expiry height
+For an ordinary transaction, the `nExpiryHeight` field is the last block height a miner may include it in, and 0 turns expiry off; since NU7 wallets are advised to set it 120 blocks after the target height. A coinbase transaction is different: since NU5 it must put its own block height here, as [Transactions](/docs/learn/transactions) describes.
+
+### External and internal scope
+The two address scopes of every account, each with its own incoming viewing key. External addresses are the ones you hand out to be paid, and internal ones receive change and the wallet's own transfers, as [Keys and addresses](/docs/learn/keys-and-addresses) shows.
+
+## F
+
+### Full node
+Software that checks every block against the consensus rules, keeps the chain state and relays to peers. Since NU6.3 the full validators are nodes descended from Zebra, such as [Zakura](#zakura); [Nodes and light clients](/docs/learn/nodes-and-light-clients) has more.
+
+### Full viewing key (FVK)
+A key that can see everything about an account but can't spend: incoming notes, when they're spent, and recoverable outgoing outputs. [Keys and addresses](/docs/learn/keys-and-addresses) shows where it comes from.
+
+## G
+
+### Global shielded budget
+The NU7 limit of 330 units per block, where each Orchard or Ironwood Action and each Sapling spend or output uses one unit. The full set of limits is in [Networks and constants](/docs/reference/networks-and-constants#nu7-shielded-limits).
+
+### Groth16
+The proving system Sapling uses, on the BLS12-381 curve with Jubjub inside the circuit. [Value pools](/docs/learn/value-pools) compares it with the others.
+
+## H
+
+### Halo 2
+The proving system of the Orchard protocol, on the Pallas and Vesta curves. Orchard and Ironwood both use it, with the same circuit, as [Value pools](/docs/learn/value-pools) explains.
+
+## I
+
+### Incoming viewing key (IVK)
+A key that finds and decrypts notes sent to its scope's addresses, memos included, but can't see when they're spent. Wallets use it for [trial decryption](#trial-decryption), as [Keys and addresses](/docs/learn/keys-and-addresses) explains.
+
+### Ironwood
+The shielded pool introduced by NU6.3 in [ZIP 229](https://zips.z.cash/zip-0229), which uses the Orchard protocol with quantum-recoverable notes. It has no address type of its own: since NU6.3, a payment to a unified address's Orchard receiver creates an Ironwood note, while payments to Sapling receivers still [go to Sapling](/docs/learn/value-pools).
+
+## L
+
+### Lead byte
+The first byte of a decrypted note plaintext, which says how to read the rest. Today Sapling and Orchard outputs use `0x02` and Ironwood outputs use `0x03`, but a scanner reading old Sapling outputs must accept `0x01` before Canopy and either `0x01` or `0x02` during Canopy's grace period, per [ZIP 212](https://zips.z.cash/zip-0212).
+
+### Light client
+A wallet that doesn't validate the chain itself. It downloads compact blocks from a server and finds its own notes with its keys, as [Nodes and light clients](/docs/learn/nodes-and-light-clients) describes.
+
+### lightwalletd
+The server that sits between a full node and light clients. It follows the node over JSON-RPC and serves compact blocks over gRPC, as [Nodes and light clients](/docs/learn/nodes-and-light-clients) shows.
+
+### Lockbox
+The deferred development fund pool, which holds issued value that a funding stream sets aside for future development under [ZIP 2001](https://zips.z.cash/zip-2001). Zakura's `getblockchaininfo` reports it as the `lockbox` value pool.
+
+### Logical action
+ZIP 317's unit for counting fee work across all bundles. It's one per Orchard or Ironwood Action, `max(spends, outputs)` for Sapling, and a size-based count for transparent, as [Transactions](/docs/learn/transactions) shows.
+
+## M
+
+### Mainnet, Testnet
+Mainnet is the production network, where ZEC has value. Testnet is the public test network, which runs the same upgrades at [different heights](/docs/reference/networks-and-constants).
+
+### MAX_MONEY
+The protocol's cap on any amount and on the total supply: 2.1 × 10¹⁵ zatoshis, which is 21 million ZEC. The [turnstile](/docs/learn/value-pools#the-turnstile) enforces it for every pool.
+
+### Memo
+A 512-byte encrypted field in every shielded output, readable by anyone who can decrypt the note. "No memo" is `0xF6` followed by zeros, according to [ZIP 302](https://zips.z.cash/zip-0302), which is still a draft.
+
+### Mempool
+A node's set of valid transactions waiting to be mined. What it admits and evicts is node policy, which can differ from the fee wallets are told to pay; see [Zakura JSON-RPC](/docs/reference/zakura-rpc).
+
+## N
+
+### Network upgrade (NU)
+A scheduled change to the consensus rules that activates at a fixed height and has its own branch ID. NU7 is the latest one on Mainnet, and [Network upgrades](/docs/learn/network-upgrades) tells their story.
+
+### Note
+A private record of value held in a shielded pool. The chain stores its [commitment](#note-commitment) and an encrypted copy of the note, never the plain note, and that encrypted copy is why a restored wallet can [find its notes](/docs/learn/notes-and-commitments) again by scanning.
+
+### Note commitment
+The value published when a note is created, which binds the note's contents without revealing them. It's appended to the pool's [commitment tree](/docs/learn/notes-and-commitments).
+
+### Note commitment tree
+An append-only Merkle tree of every note commitment in one pool. Each shielded pool has [its own](/docs/learn/notes-and-commitments).
+
+### NSM
+The Network Sustainability Mechanism, which since NU7 receives 60% of transaction fees. It reissues that value through future block subsidies without changing the supply cap, as [Network upgrades](/docs/learn/network-upgrades) explains.
+
+### Nullifier
+A value revealed when a note is spent, unique to that note and impossible to link to its commitment without the owner's key. It lets the chain reject double-spends without learning which note was spent; [Nullifiers](/docs/learn/nullifiers) tells the whole story.
+
+### Nullifier set
+Each pool's set of every nullifier revealed so far. A transaction that repeats one is [invalid](/docs/learn/nullifiers).
+
+## O
+
+### Orchard
+The shielded pool introduced at NU5. Since NU6.3 it accepts no new value, and value can only leave it, including into Ironwood, as [Value pools](/docs/learn/value-pools) explains.
+
+### Orchard protocol
+The cryptographic design shared by the Orchard and Ironwood pools: the Pallas and Vesta curves, Sinsemilla, the Action circuit and Halo 2. Keys and addresses belong to the protocol, so one key [works in both pools](/docs/learn/keys-and-addresses).
+
+### Outgoing viewing key (OVK)
+A key that lets a sender decrypt the outputs it created, so its wallet can show sent payments. A sender can also choose to make an output unrecoverable to it, as [Keys and addresses](/docs/learn/keys-and-addresses) explains.
+
+## P
+
+### PCZT
+Partially Created Zcash Transaction, a format for passing a transaction between the parties that build, prove and sign it, such as an app and a hardware signer. It's specified by [ZIP 374](https://zips.z.cash/zip-0374), which is a draft.
+
+### Pool
+One of the separate places ZEC is held on the chain: transparent, Sprout, Sapling, Orchard or Ironwood, each with its own [rules](/docs/learn/value-pools) and its own recorded total. Value can move between pools, but the move reveals the amount.
+
+## R
+
+### Receiver
+One address inside a [unified address](#unified-address-ua), tagged with a typecode: Orchard `0x03`, Sapling `0x02`, P2SH `0x01` or P2PKH `0x00`. A sender pays the most preferred receiver it supports, and since NU6.3 a payment to the Orchard receiver [lands in Ironwood](/docs/learn/keys-and-addresses), not Orchard.
+
+### Regtest
+A private local chain where you choose the upgrade heights and mine blocks whenever you like. [Thus Spoke Zakura](/docs/tools/thus-spoke-zakura) runs one for you.
+
+## S
+
+### Sapling
+The shielded pool introduced in 2018, which uses Groth16. It still accepts new value, though a draft, [ZIP 219](https://zips.z.cash/zip-0219), would close it to deposits at NU8.
+
+### Shielding
+Moving value from the transparent pool into a shielded pool. It reveals the amount moved, because the value crosses the [turnstile](#turnstile).
+
+### Spending key
+The key that authorizes spends. Every viewing key is derived from it, so it never needs to leave the signer, as [Keys and addresses](/docs/learn/keys-and-addresses) explains.
+
+### Sprout
+Historical. The original shielded pool, which has accepted no deposits since Canopy and whose funds can't be spent since NU7, because only v4 transactions could spend them.
+
+## T
+
+### TEX address
+A transparent P2PKH address written in Bech32m, with prefix `tex` or `textest`, which tells the sender to pay from transparent inputs only. It's defined by [ZIP 320](https://zips.z.cash/zip-0320).
+
+### Transparent
+The Bitcoin-style pool and its addresses, `t1` and `t3` on Mainnet, where amounts and addresses are public. [Value pools](/docs/learn/value-pools) compares it with the shielded pools.
+
+### Trial decryption
+How a wallet finds its notes: it tries to decrypt each shielded output with its incoming viewing keys and keeps the ones that work. [Nodes and light clients](/docs/learn/nodes-and-light-clients) walks through it.
+
+### Turnstile
+The consensus rule from [ZIP 209](https://zips.z.cash/zip-0209) that rejects a block if any pool's balance would go below zero. It means no more can leave a pool than was publicly put in, as [Value pools](/docs/learn/value-pools#the-turnstile) explains.
+
+## U
+
+### Unified address (UA)
+One address string that combines one or more receivers, at least one of them shielded, defined by [ZIP 316](https://zips.z.cash/zip-0316) and starting with `u` on Mainnet. Give out unified addresses with an Orchard receiver so payments [land in Ironwood](/docs/learn/keys-and-addresses).
+
+### Unified viewing keys (UFVK, UIVK)
+The unified encodings of full and incoming viewing keys, starting with `uview` and `uivk` on Mainnet. Every prefix is in [Networks and constants](/docs/reference/networks-and-constants#address-and-key-prefixes).
+
+### use_qsk
+A flag from [ZIP 2005](https://zips.z.cash/zip-2005) that changes how Orchard-protocol keys derive `rivk`, and so changes the addresses an account produces. A wallet restoring from a seed may need to [check both](/docs/learn/keys-and-addresses) variants.
+
+## V
+
+### v5, v6 transaction
+The two valid transaction formats since NU7, now that v4 is invalid. v5, from [ZIP 225](https://zips.z.cash/zip-0225), has transparent, Sapling and Orchard bundles, and v6, from [ZIP 229](https://zips.z.cash/zip-0229), adds the Ironwood bundle.
+
+### Value balance
+A transaction's net value leaving one pool, spent from the pool minus created in it, published in fields such as `valueBalanceIronwood`. A positive value means value [leaves the pool](/docs/learn/value-pools).
+
+### Viewing key
+Any key that can see an account's activity but can't spend: a full, incoming or outgoing viewing key. [Keys and addresses](/docs/learn/keys-and-addresses) shows how they relate.
+
+## W
+
+### Witness
+The sibling hashes along a note's path to the root of its commitment tree. A wallet needs a current witness to prove a note exists when it [spends it](/docs/learn/notes-and-commitments).
+
+## Z
+
+### Zakura
+A consensus-compatible Rust full node forked from Zebra. It validates and serves [JSON-RPC](/docs/reference/zakura-rpc), but it has no wallet.
+
+### zatoshi
+The smallest unit of ZEC, where 1 ZEC is 100,000,000 zatoshis. Do amount arithmetic in [integer zatoshis](/docs/reference/networks-and-constants#money).
+
+### zcashd
+Historical. The original C++ node and wallet, which never implemented NU6.3 and so can't follow the chain; it lives on only as a P2P sidecar behind Zakura, as [Migrating from zcashd](/docs/reference/migrating-from-zcashd) explains.
+
+### zcashd-compat mode
+A Zakura mode that runs a patched `zcashd` as a P2P sidecar, so old wallet RPC integrations keep working for transparent and Sapling funds. [Zakura JSON-RPC](/docs/reference/zakura-rpc#zcashd-compat-mode) shows how to set it up.
+
+### Zebra
+The Rust full node that Zakura is forked from. Nodes descended from Zebra are the full validators from NU6.3 onward, as [Nodes and light clients](/docs/learn/nodes-and-light-clients) explains.
+
+### ZEC
+The currency unit of Zcash, divisible into 10⁸ zatoshis.
+
+### ZIP
+Zcash Improvement Proposal, the documents that specify protocol changes, wallet standards and processes. The ones that matter today are in the [ZIP index](/docs/reference/zips).
+
+### zk-SNARK
+A short zero-knowledge proof that a statement is true, without revealing why it's true. Shielded transactions use them to prove their spends and outputs are valid without revealing the notes; Sapling uses Groth16, and Orchard and Ironwood use Halo 2.
+
+## Summary
+
+Most of these terms come back to a few ideas: notes and their commitments, nullifiers, keys and the addresses they make, and the pools that hold value. When a definition here feels too short, follow its link to the page that tells the full story.
+
+Back to the start: [Reference](/docs/reference).
+
+<Accordions>
+<Accordion title="Sources">
+- Definitions follow the [Zcash Protocol Specification](https://zips.z.cash/protocol/protocol.pdf) and the ZIPs at zcash/zips commit `31fabec`, as linked in each entry.
+- Compact block fields: the lightwallet protocol files that zcash.js vendors, `compact_formats.proto` and `service.proto`.
+- Zakura, lockbox reporting and compat mode: Zakura commit `bc77ed7`.
+</Accordion>
+</Accordions>

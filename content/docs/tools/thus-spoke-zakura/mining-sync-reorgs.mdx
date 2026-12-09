@@ -1,0 +1,112 @@
+---
+title: Mining, sync and reorgs
+description: Mine blocks when you choose, follow a block into the wallet, and rewrite recent history on purpose to test how your code copes.
+---
+
+So far, every payment has mined its own confirming block, and we haven't had to think about mining at all. That's convenient, but it hides exactly the things a payment app has to get right. What does your code show while a payment waits for its first block? What happens when a transaction expires? And what does it do when a block it trusted disappears?
+
+To test those, we need to decide for ourselves when blocks appear, and sometimes take them away again. In this chapter we'll mine by hand, choose how an instance mines, watch the wallet follow the chain, and then rewrite recent history on purpose.
+
+Before we start, one word. A transaction is confirmed when Zakura reports it in a block on its current chain. That doesn't update the wallet instantly. As we saw in [How an instance works](/docs/tools/thus-spoke-zakura/how-an-instance-works#following-a-block), lightwalletd still has to index the block, and the wallet still has to scan it.
+
+## Mining blocks
+
+Let's mine two blocks:
+
+```console
+$ ths mine 2
+2 of 2 blocks confirmed on default. Mining completed. Wallet synchronized. New tip: 9ef8f0064e3f088f2012fe04d5d70b42f00ae1e9676cdc3d5384ad31d384b8c4
+```
+
+You'll see a different tip hash, because it changes on every run. The count can be anything from 1 to 10,000, and the command returns only after the wallet has synchronized to the new tip. The Mine button in the dashboard does the same thing.
+
+While `ths mine 2` is running, the node may already have both blocks. The command waits a little longer, until the wallet has scanned them, so your next balance check sees them too. Behind the command is a mining job on the server; the [reference](/docs/tools/thus-spoke-zakura/cli-reference#mining-jobs) describes the job's HTTP routes and states.
+
+Like a payment, a mining job has an idempotency key, and `ths mine` saves its key in the instance directory before it submits. It then waits for up to 300 seconds. If the response is lost or you interrupt it, rerun `ths mine` with the same count and it picks up the same job. Once the job finishes, the key is cleared, and the next `ths mine` mines new blocks. Job history and keys only last as long as the server process. [Retries and failures](/docs/tools/thus-spoke-zakura/retries#mining-has-a-different-boundary) has the exact rules for reusing a mining key.
+
+## Choosing how an instance mines
+
+`ths start` picks one mining mode for the instance's whole life. There are four:
+
+- `auto`, the default, where each payment, faucet or treasury operation mines its own confirming block.
+- `interval`, chosen with `--block-time <SECS>`, where a background task mines a block every `SECS` seconds, even an empty one.
+- `mempool`, chosen with `--mine-on-mempool`, where a background task mines whenever the mempool holds a new, nonempty set of transactions.
+- `manual`, chosen with `--no-auto-mine`, where nothing is mined until you run `ths mine`.
+
+These flags conflict with each other. Startup funding mines in every mode. Blocks from the `interval` and `mempool` background tasks don't count toward a `ths mine` job. `GET /api/v1/status` reports the mode as `mining_mode`.
+
+Manual mode is the one to use when you want to see a payment wait. Start an instance with `--no-auto-mine` and have Alice pay Bob. `ths wallet send` submits the payment, waits up to 30 seconds for a block, then gives up, exits with status 1 and prints the payment's idempotency key. The payment itself is fine; it's waiting for a block. Run `ths mine 1` in another terminal, then rerun the same send command, and it picks up the same payment instead of making a new one.
+
+## How the wallet follows the chain
+
+About every two seconds, the server asks Zakura for its tip height and hash and compares them with the checkpoint the wallet has scanned to. If either has changed, it waits for lightwalletd to index the new blocks, rewinds the wallet if the stored hashes disagree, scans, and publishes a new snapshot. If something goes wrong, it reports `wallet_sync.state: "error"`, and the last good snapshot stays visible.
+
+Why compare hashes and not just heights? Because after a reorganization, height 103 can name a different block than it did a minute ago. The height alone wouldn't notice; the hash does.
+
+One more timing detail. A newly confirmed Ironwood output can need one more block before it can be spent. In `auto` mode, a send mines at most one such block itself and tries once more. In `manual` or `mempool` mode, run `ths mine 1`; until then, the payment waits in `preparing` with its original key.
+
+## Rewriting history
+
+On a real network, a reorganization happens when another branch of the chain overtakes the one you were following. Your code has to cope with it, so you want to test it, and Regtest lets you cause one whenever you like.
+
+<ThsReorgRollback />
+
+The picture shows two alternatives, starting from the same chain at height 103. A reorg removes the last few blocks and mines the same number of replacements, so the height stays the same but the hashes change. A rollback removes the last few blocks and mines nothing, so the height drops. Let's try a reorg of three blocks, and then wait for the wallet:
+
+```bash
+ths reorg --depth 3
+ths wait
+```
+
+Without any other option, THS doesn't rebroadcast the transactions that were in the dropped blocks, although Zakura may still put them back in its mempool. To try to keep them, add `--keep-txs`:
+
+```bash
+ths --json reorg --depth 3 --keep-txs
+ths wait
+```
+
+Now THS tries to put the original transactions, apart from the mining rewards, back into the replacement blocks, and checks that the replacement blocks include them. With `--json`, the output lists `retained_txids` and `failed_transactions`, and the command exits nonzero if any transaction wasn't kept.
+
+A rollback is the same shape, without replacements:
+
+```bash
+ths rollback --depth 3
+ths wait
+```
+
+Either way, the wallet rewinds and scans again. What about payments whose confirming block was removed? They become `unconfirmed`, keeping their transaction ID and key. The server keeps watching them, but it doesn't rebroadcast, replace or mine them. If a later block includes one again, it goes back to `confirmed`.
+
+The depth can be anything from 1 to 1,000, but it must stay within Zakura's window of recent, non-final blocks, and it must leave at least block 1 in place. A reorg or rollback can't run while a mining job, a payment's execution or another chain operation holds the chain; it fails with HTTP 409. A payment that's only recorded and waiting doesn't block it.
+
+## Testing across NU7
+
+By default, NU7 activates at height 1, like every earlier upgrade. To test your code across the NU7 boundary, start an instance with a later activation height. The height is fixed when the instance starts, so use a new name, with a port offset while `default` is running, or stop `default` first:
+
+```bash
+ths --name nu7 start --no-open --nu7-height 150 --port-offset 10
+```
+
+Startup mines only about a hundred blocks, so this instance becomes ready under NU6.3 rules, with Ironwood already active. Mine up to height 150, and NU7 activates; the block at height 150 is the first NU7 block. Payments built before then use the NU6.3 consensus branch ID. Reorgs and rollbacks can cross the boundary in either direction. `GET /api/v1/status` reports the height as `nu7_activation_height`. [Network upgrades](/docs/learn/network-upgrades) explains what NU7 changes.
+
+<Accordions>
+<Accordion title="Going further: reorg and rollback over HTTP">
+The HTTP forms are `POST /api/v1/reorg` with `{"depth": 3, "keep_txs": true}` and `POST /api/v1/rollback` with `{"depth": 3}`. Both return `depth`, `old_tip` and `new_tip`, each as `{height, hash}`, plus `removed_hashes`, `replacement_hashes`, `retained_txids` and `failed_transactions`.
+
+Neither is ever retried automatically. The chain change can succeed and the wallet sync that follows it can fail, so after an error or a lost response, check the current tip before trying again.
+</Accordion>
+</Accordions>
+
+## Summary
+
+Mining is ours to control. `ths mine` mines a set number of blocks through a keyed job you can resume, and the mining mode, chosen once at start, decides whether anything else mines. The wallet follows the chain by height and hash, which is how it notices when a block has been replaced. Reorgs and rollbacks let us replace or remove recent blocks on purpose, and payments that lose their block become `unconfirmed` until a later block includes them again.
+
+Next, we'll point our own code at the instance: [Connecting your app](/docs/tools/thus-spoke-zakura/connect-your-app).
+
+<Accordions>
+<Accordion title="Sources">
+- Mining jobs and modes: THS `book/mining-and-sync.md`, `crates/ths-server/src/mining.rs`, `crates/ths-server/src/api/mining.rs`.
+- Wallet sync loop: THS `crates/ths-server/src/wallet.rs`.
+- Reorg and rollback: THS `crates/ths-server/src/chain.rs`.
+- CLI flags and the `ths mine` journal: THS `crates/ths-cli/src/args.rs`, `crates/ths-cli/src/client.rs`.
+</Accordion>
+</Accordions>

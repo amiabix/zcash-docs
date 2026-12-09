@@ -1,0 +1,454 @@
+---
+title: A wallet and an account
+description: Start the running program. Open a wallet on disk, give Alice an account from her recovery phrase, attach a signer, and issue an address she can be paid at.
+---
+
+Now we start the program that the rest of this book builds. By the end of [Paying Bob](/docs/tools/zcashjs/send-and-shield), it will pay Bob 1 ZEC from Alice's 3 ZEC note. In this chapter it does the groundwork: it opens a wallet, gives Alice an account, and prints an address where she can receive money.
+
+We'll keep everything in one file, `alice.ts`, in the folder from [Getting started](/docs/tools/zcashjs/getting-started), and run it against testnet.
+
+One thing to settle before the first listing: where the program runs. Our wallet keeps its data on disk so that it survives between runs, and durable Node storage is qualified on Linux, where it relies on `/usr/bin/flock`. That's how we ran every listing in this chapter: Node 24 on Linux, starting from an empty folder. On macOS or Windows, swap the `storage` line for `{ kind: 'memory' }` while you follow along. Everything works the same, except that the wallet forgets everything when the program ends, so every run starts fresh.
+
+## Opening a wallet
+
+A wallet client is the part of zcash.js that remembers things. It keeps a SQLite database and runs a wallet engine off your main thread. Listing 1 opens one.
+
+```ts title="Listing 1: alice.ts"
+import { createWalletClient } from '@zcashlabs/zcash.js';
+
+async function main() {
+  const wallet = await createWalletClient('https://testnet.zec.rocks:443', {
+    network: 'testnet',
+    storage: { kind: 'node-filesystem', path: './alice-wallet' },
+  });
+  try {
+    console.log(await wallet.accounts.list());
+    // The rest of the program goes here.
+  } finally {
+    await wallet.close();
+  }
+}
+
+main().catch(console.error);
+```
+
+Run it with `node alice.ts` in a folder with no `alice-wallet` yet, and it prints an empty list:
+
+```text
+[]
+```
+
+The wallet is brand new and has no accounts. The run also created the `alice-wallet` folder, holding the database and an `owner.lock` file that marks who has it open.
+
+Opening a wallet does less than you might expect. It doesn't make a recovery phrase, create an account, scan the chain or send anything. Here it doesn't even contact the server. It gives us a handle with defaults we can see and change.
+
+Look at what we passed. The first argument is the same lightwalletd as before; from it, zcash.js builds a light client that the wallet uses both to scan blocks and to submit transactions. Then there's `storage`, which has no default at all. zcash.js won't quietly pick a temporary wallet for you, so you say where the data lives. `node-filesystem` keeps it in the `./alice-wallet` folder, so it survives between runs. On macOS and Windows, durable Node storage isn't qualified yet; while you experiment there, use `{ kind: 'memory' }`, which works anywhere and forgets everything when the program ends.
+
+The `finally` block matters too. `wallet.close()` stops accepting new calls and lets work already in progress finish at a safe point. Always await it before your program exits.
+
+<ZjsWalletRuntime />
+
+The picture shows where your calls go. They wait in a short queue in front of the engine, which owns the database and reads the Sapling proving parameters only when a Sapling proof needs them. On Node the engine runs as WebAssembly in worker threads, in a browser as WebAssembly in dedicated workers, and on React Native as a native library.
+
+## Alice's recovery phrase
+
+An account starts from a recovery phrase, the list of words that holds all of Alice's keys. zcash.js doesn't make phrases or back them up; that's your app's job. So before Alice can have an account, we need a fresh phrase for her, one made only for testnet that has never received money. Install a BIP39 library, the same one the SDK's own examples use:
+
+```sh
+npm install @scure/bip39
+```
+
+Then save Listing 2 as `new-phrase.ts`.
+
+```ts title="Listing 2: new-phrase.ts"
+import { generateMnemonic } from '@scure/bip39';
+import { wordlist } from '@scure/bip39/wordlists/english.js';
+
+console.log(generateMnemonic(wordlist, 256));
+```
+
+Run it once, straight into a file, so the phrase never scrolls past on screen:
+
+```sh
+node new-phrase.ts > alice-phrase.txt
+```
+
+`alice-phrase.txt` now holds 24 words drawn from a secure random source. Keep the file: every later run reopens Alice's account from the same phrase. It's fine for a test-only phrase, and nothing more; a real app shows the phrase to the user once and makes sure they saved it, as the "Going further" section at the end shows.
+
+The program will read the phrase from an environment variable. Change the top of `main` to match Listing 3.
+
+```ts title="Listing 3"
+async function main() {
+  const phrase = process.env.ALICE_PHRASE;
+  if (!phrase) throw new Error('Set ALICE_PHRASE to a test phrase');
+  const mnemonic = new TextEncoder().encode(phrase);
+```
+
+zcash.js takes the phrase as bytes, so we encode it once and pass the bytes around. At the end of the program we'll zero those bytes. That's a best effort, not a guarantee: the original string and any other copies stay in memory until the garbage collector takes them. Never log a phrase or send it to analytics.
+
+## Creating Alice's account
+
+Now the account itself. Replace the `console.log` and the comment in Listing 1 with Listing 4, and declare the two variables and the `sync` helper just above the `try`.
+
+```ts title="Listing 4"
+  let signer: MemorySigner | undefined;
+  let binding: SignerBinding | undefined;
+  const sync = async () => {
+    const status = await wallet.sync();
+    if (!status.targetReached) throw new Error('Sync stopped before the tip');
+  };
+
+  try {
+    await sync();
+    let alice = (await wallet.accounts.list()).find(account => account.name === 'Alice');
+    if (alice === undefined) {
+      const created = await wallet.accounts.create({ mnemonic, name: 'Alice' });
+      alice = created.account;
+      signer = created.signer;
+    } else {
+      signer = await wallet.accounts.restoreSigner({ accountId: alice.id, mnemonic });
+    }
+    binding = await wallet.accounts.attachSigner({ accountId: alice.id, signer });
+    if (binding.state !== 'ready') throw new Error('Alice cannot sign yet');
+```
+
+There's a lot in these lines, so let's take them in order.
+
+First we sync. Syncing is how a wallet catches up with the chain, and it gets its own chapter next. We need it here because a new account needs a *birthday*, the height where scanning for its money begins. `accounts.create` uses the height of the wallet's last sync, since a brand-new phrase can't have received anything before then. Without a completed sync there is no birthday, and `create` fails with `SYNC_REQUIRED`. Our little helper also refuses to continue if the sync stopped short of the tip.
+
+Then we look for Alice. On the first run there's no account called Alice, so we create one from her phrase. On every later run the account is already in the database, and we only need her signer back.
+
+<ZjsAccountSigner />
+
+That split between account and signer is the heart of this chapter. A phrase gives the wallet two separate things. The account record is stored in the database. It holds viewing keys, scan progress and history, so it can see Alice's money but not spend it. The signer holds the spending authority. It lives only in memory, it's owned by your code, and the database never stores it. That's why reopening the wallet brings back Alice's account but not her signer, and why later runs call `restoreSigner`. It rebuilds the signer from the phrase, makes no network request, and checks the result against the account's viewing key, so the wrong phrase fails with `ACCOUNT_KEY_MISMATCH`.
+
+A fresh signer doesn't do anything until we attach it to the account. `attachSigner` returns a binding, and we only go on if its state is `ready`. If it's `recovery-required` instead, the account is fine but this signer mustn't be used.
+
+## An address for Alice
+
+Alice needs an address before anyone can pay her. Add Listing 5 after the binding check.
+
+```ts title="Listing 5"
+    const request = { format: 'unified', transparent: 'omit', sapling: 'omit', ironwood: 'require' } as const;
+    const address = await wallet.addresses.current({ accountId: alice.id, request })
+      ?? (await wallet.addresses.next({ accountId: alice.id, request })).address;
+    console.log('Alice receives at', address);
+```
+
+The `request` asks for a [unified address](/docs/learn/keys-and-addresses#unified-addresses) with only an Ironwood receiver. Leaving out the transparent receiver matters for privacy. Anyone who sees a unified address with a transparent receiver can link that receiver to the shielded ones, and a payment to it puts that receiver on chain. Ironwood-only is also what the wallet's default policy can spend, as we'll see.
+
+`current` returns the address the account last handed out, or `null` if it hasn't handed one out yet. Only then do we call `next`, which allocates a new address and records that it was shown. That way, running the program again prints the same address instead of a new one each time.
+
+The result is a unified address. Inside it, zcash.js encodes the Ironwood receiver as an Orchard receiver. When a sender's wallet picks that receiver and builds an Ironwood output for it, as in Alice's payment in [Transactions](/docs/learn/transactions), the money lands in Ironwood.
+
+## Running it
+
+Finally, close everything we opened. Replace the old `finally` block with this one:
+
+```ts title="Listing 6"
+  } finally {
+    mnemonic.fill(0);
+    try { await binding?.dispose(); }
+    finally {
+      try { await wallet.close(); }
+      finally { await signer?.dispose(); }
+    }
+  }
+```
+
+We dispose things in reverse order, and each step runs even if the one before it throws. `wallet.close()` disposes the bindings it tracks, but never the signer, because the signer is yours. In rc.1 a signer you forget to dispose also keeps the wallet's worker alive, and Node won't exit.
+
+Now run the program with your phrase:
+
+```sh
+ALICE_PHRASE="$(cat alice-phrase.txt)" node alice.ts
+```
+
+It prints one line. When we ran it, the line began like this; yours will show a different address:
+
+```text
+Alice receives at utest1f8wc063724gp2q5wul9tfeqh7fhwjdyv6zdcgraslv00n29tvvl6dmtjd94azyu4cxpy9q8wt76c32…
+```
+
+Now run it a second time with the same phrase. This time the account is already in `alice-wallet`, so the program takes the other branch: it rebuilds Alice's signer with `restoreSigner` instead of creating an account, and `current` finds the address she already handed out. When we did this, the second run printed exactly the same line as the first.
+
+<Callout type="warn" title="The phrase is the money">
+  Anyone with Alice's phrase can spend her funds, and the wallet database is not a backup of it. Back the phrase up separately, keep it out of logs, the database and analytics, and in a real app keep it in the platform's secure storage rather than an environment variable.
+</Callout>
+
+<Accordions>
+<Accordion title="The whole program so far">
+
+```ts title="alice.ts"
+import { createWalletClient } from '@zcashlabs/zcash.js';
+import type { MemorySigner, SignerBinding } from '@zcashlabs/zcash.js';
+
+async function main() {
+  const phrase = process.env.ALICE_PHRASE;
+  if (!phrase) throw new Error('Set ALICE_PHRASE to a test phrase');
+  const mnemonic = new TextEncoder().encode(phrase);
+
+  const wallet = await createWalletClient('https://testnet.zec.rocks:443', {
+    network: 'testnet',
+    storage: { kind: 'node-filesystem', path: './alice-wallet' },
+  });
+  let signer: MemorySigner | undefined;
+  let binding: SignerBinding | undefined;
+  const sync = async () => {
+    const status = await wallet.sync();
+    if (!status.targetReached) throw new Error('Sync stopped before the tip');
+  };
+
+  try {
+    await sync();
+    let alice = (await wallet.accounts.list()).find(account => account.name === 'Alice');
+    if (alice === undefined) {
+      const created = await wallet.accounts.create({ mnemonic, name: 'Alice' });
+      alice = created.account;
+      signer = created.signer;
+    } else {
+      signer = await wallet.accounts.restoreSigner({ accountId: alice.id, mnemonic });
+    }
+    binding = await wallet.accounts.attachSigner({ accountId: alice.id, signer });
+    if (binding.state !== 'ready') throw new Error('Alice cannot sign yet');
+
+    const request = { format: 'unified', transparent: 'omit', sapling: 'omit', ironwood: 'require' } as const;
+    const address = await wallet.addresses.current({ accountId: alice.id, request })
+      ?? (await wallet.addresses.next({ accountId: alice.id, request })).address;
+    console.log('Alice receives at', address);
+  } finally {
+    mnemonic.fill(0);
+    try { await binding?.dispose(); }
+    finally {
+      try { await wallet.close(); }
+      finally { await signer?.dispose(); }
+    }
+  }
+}
+
+main().catch(console.error);
+```
+
+</Accordion>
+<Accordion title="Going further: making a phrase for a new user">
+
+In a real app, a new user needs a new phrase. Generate it with a BIP39 library that uses a secure random source, show it, and make sure the user saved it before you create the account. The repository's own example uses `@scure/bip39`:
+
+```ts title="create-account.ts"
+import { generateMnemonic } from '@scure/bip39';
+import { wordlist } from '@scure/bip39/wordlists/english.js';
+import type { WalletClient } from '@zcashlabs/zcash.js';
+
+export async function createNewAccount(
+  wallet: WalletClient,
+  confirmBackup: (phrase: string) => Promise<boolean>,
+) {
+  const synced = await wallet.sync();
+  if (!synced.targetReached) throw new Error('Sync stopped before reaching its target');
+  const phrase = generateMnemonic(wordlist, 256); // 24 English words
+  if (!await confirmBackup(phrase)) throw new Error('Mnemonic backup was not confirmed');
+  const mnemonic = new TextEncoder().encode(phrase);
+  try {
+    return await wallet.accounts.create({ mnemonic });
+  } finally {
+    mnemonic.fill(0);
+  }
+}
+```
+
+`create` picks the next unused account index for that phrase and returns `{ account, signer }`, which you attach and dispose just as in Listing 4. In rc.2 only, `create` also accepts a `birthday` from `resolveBirthday`, so it works on a wallet that has never synced.
+
+</Accordion>
+<Accordion title="Going further: restoring a phrase that already has history" id="recover-an-existing-mnemonic">
+
+A user who already has a phrase, with money behind it, imports it instead. The difference is the birthday: an old phrase may have received funds long ago, so the wallet must scan from early enough to find them.
+
+```ts title="import-account.ts"
+import { accountIndex } from '@zcashlabs/zcash.js';
+import type { WalletClient } from '@zcashlabs/zcash.js';
+
+export async function importAccount(wallet: WalletClient, mnemonic: Uint8Array) {
+  const { account, signer } = await wallet.accounts.import({
+    mnemonic,                      // UTF-8 bytes of the phrase
+    accountIndex: accountIndex(0),
+    birthday: 'fullScan',
+    name: 'Alice',
+  });
+  try {
+    const binding = await wallet.accounts.attachSigner({ accountId: account.id, signer });
+    return { account, signer, binding }; // caller checks binding.state, then owns both handles
+  } catch (error) {
+    await signer.dispose(); // attach failed: do not leak the signer
+    throw error;
+  }
+}
+```
+
+`'fullScan'` asks for a scan from the very beginning, which can be slow. If you know a height at or before the account's first activity, build a checkpoint there instead:
+
+```ts title="import-at-height.ts"
+import { accountIndex, resolveBirthday } from '@zcashlabs/zcash.js';
+import type { LightClient, WalletClient } from '@zcashlabs/zcash.js';
+
+export async function importAtHeight(
+  wallet: WalletClient, light: LightClient, mnemonic: Uint8Array, firstScanHeight: number,
+) {
+  const birthday = await resolveBirthday({ light, firstScanHeight });
+  return wallet.accounts.import({ mnemonic, accountIndex: accountIndex(0), birthday });
+}
+```
+
+`resolveBirthday` fetches and checks the tree state just before that height. It doesn't find out when the account was first used; you have to know that.
+
+Two warnings come with restoring. On testnet, rc.1's sync stops with `RESOURCE_LIMIT` at a handful of very busy blocks near heights 4,683,842 and 4,688,444, so a testnet restore whose birthday is before them, `'fullScan'` included, gets stuck there; [Syncing and balances](/docs/tools/zcashjs/sync#busy-testnet-blocks) explains. And on mainnet, most shielded funds from before Ironwood sit in Orchard. zcash.js shows them in the balance but can't spend or migrate them, because it has no legacy Orchard proving. Tell the user to move those funds with the wallet they came from.
+
+If the account used a BIP39 passphrase, pass `passphrase` to `import` and to `restoreSigner` as well.
+
+</Accordion>
+<Accordion title="Going further: watch-only accounts, and keys without a wallet" id="viewing-keys-and-addresses-without-a-wallet">
+
+A full viewing key gives a watch-only account. It sees incoming and outgoing payments but can never spend.
+
+```ts title="import-viewing.ts"
+import type { WalletClient } from '@zcashlabs/zcash.js';
+
+export async function importWatchOnly(wallet: WalletClient, viewingKey: string) {
+  return wallet.accounts.import({
+    viewingKey, birthday: 'fullScan', viewOnly: true, name: 'Watch only',
+  });
+}
+```
+
+This returns only the account record, with no signer, and attaching a signer later doesn't lift `viewOnly`. An incoming-only viewing key can't make a wallet account at all; it fails with `INCOMING_ONLY_WALLET_UNSUPPORTED`.
+
+For incoming-only keys, and for working with keys outside a database, the standalone `viewing` and `addresses` namespaces take a viewing key and a `Network`:
+
+```ts title="derive-address.ts"
+import { accountFromViewingKey, addresses, diversifierIndex } from '@zcashlabs/zcash.js';
+import type { Network } from '@zcashlabs/zcash.js';
+
+export async function deriveAddress(network: Network, encoded: string) {
+  const account = await accountFromViewingKey({
+    network, format: 'ufvk', encoded, enabledPools: ['transparent', 'sapling', 'ironwood'],
+  });
+  try {
+    return await addresses.find({
+      account,
+      start: diversifierIndex(0n),
+      maxAttempts: 100,
+      request: { format: 'unified' },
+    });
+  } finally {
+    await account.viewing.dispose();
+  }
+}
+```
+
+`addresses.derive` tries one exact index, and `addresses.find` searches a bounded range. Neither records that an address was shown, so prefer the wallet's own methods when you hand out addresses. `addresses.decode` lists an address's receivers, and `addresses.selectReceiver` picks one for a pool and a consensus context. `viewing.toIncoming` makes an incoming-only key, and `viewing.export` demands `acknowledge: 'discloses-viewing-authority'`, because a viewing key reveals the account's whole history. Dispose every viewing handle you create.
+
+</Accordion>
+<Accordion title="Going further: choosing receivers" id="choose-receivers">
+
+A `request` either names a format alone or names all three receivers. `{ format: 'transparent' }` gives one transparent address. `{ format: 'unified' }` alone gives every receiver the account has, which for a phrase-based account means transparent, Sapling and Ironwood. Naming all three gives exactly what you ask: each is `'require'` or `'omit'`, `transparent` also accepts `'allow'`, and at least one of `sapling` or `ironwood` must be `'require'`. Naming only some of them is a type error, and in rc.2 also a run-time `INVALID_ARGUMENT` with the detail `ADDRESS_REQUEST_INCOMPLETE`.
+
+The wallet has other address methods too. `at` exposes the address at an exact index and records it, and `list` lists the addresses already issued.
+
+Transparent addresses come with a gap limit. They're drawn from the 10 unused indices after the last one that received funds, so a restored wallet can always find them again. Once all ten are handed out, `next` fails with `DISCOVERY_RANGE_UNSAFE` and the detail `ADDRESS_GAP_LIMIT` until one of them receives money. A unified address with both transparent and Sapling receivers uses the same window, so a bare `{ format: 'unified' }` can hit the limit too. If it does, ask for shielded and transparent addresses separately.
+
+</Accordion>
+<Accordion title="Going further: keeping the wallet's data safe" id="encrypt-at-rest">
+
+Only one owner may open a database at a time; a second process or browser tab gets `STORAGE_BUSY`. In a browser the durable kind is `{ kind: 'browser-opfs', name }`, and on React Native it's `{ kind: 'native-filesystem', path }` with an absolute path in app storage. `memory` loses everything on close, including the payment records that let an app recover after a crash.
+
+The three durable kinds accept a 32-byte `encryptionKey`:
+
+```ts title="open-encrypted.ts"
+import { createWalletClient } from '@zcashlabs/zcash.js';
+
+export async function openEncrypted(path: string, key: Uint8Array) {
+  return createWalletClient('https://testnet.zec.rocks:443', {
+    network: 'testnet',
+    storage: { kind: 'node-filesystem', path, encryptionKey: key },
+  });
+}
+```
+
+The database and its journal are then encrypted with AES-256-GCM, using per-file keys derived from yours with HKDF-SHA256. Every 4 KiB block is authenticated, so a tampered block fails to read rather than returning altered data. All three durable kinds write the same format, so an encrypted wallet's files can move between Node, browsers and devices. Encryption hides the contents, but not file sizes, write timing or the `owner.lock` file.
+
+Opening with the wrong key, without the key, or with a key for a wallet that was never encrypted fails with `STORAGE_KEY_MISMATCH`. There's no way to encrypt an existing plaintext wallet in place; create a new one and recover the account into it. Your app derives and guards the key, for example from a password through a memory-hard function, or as a random key in the operating system's keystore.
+
+</Accordion>
+<Accordion title="Going further: the defaults, and changing them" id="defaults">
+
+The wallet we opened came with defaults for confirmations, fees, expiry, freshness and more; [API reference](/docs/tools/zcashjs/api-reference#wallet-defaults) lists every one. The one that shapes this book is the transaction policy, which is Ironwood only. It means Alice's funds must be in Ironwood to be spendable, and her change goes back to Ironwood. It doesn't by itself force Bob's output into Ironwood: that's why Bob gives an address with an Ironwood receiver, and why an app that promises shielded delivery checks the pool of each payment output before approval. Spending Sapling or transparent funds needs an explicit `transactionPolicy`, as in [Paying Bob](/docs/tools/zcashjs/send-and-shield#shield-transparent-funds).
+
+You can override defaults when you open the wallet:
+
+```ts title="open-overrides.ts"
+import { createWalletClient } from '@zcashlabs/zcash.js';
+
+export async function openWallet(endpoint: string) {
+  return createWalletClient(endpoint, {
+    network: 'testnet',
+    storage: { kind: 'node-filesystem', path: './my-wallet' },
+    transportOptions: { timeoutMs: 15000, sourceId: 'my-node' },
+    confirmations: { trusted: 5, untrusted: 5, allowZeroConfirmationShielding: false },
+    observation: { pollIntervalMs: 3000, maxBufferedUpdates: 16 },
+  });
+}
+```
+
+`runtime` takes individual fields. `confirmations`, `observation`, `recovery`, `proving` and `transactionPolicy` each take a complete object. A `transactionPolicy` also sets the confirmations unless you pass `confirmations` too, and then the two must match. The queue in front of the engine holds `runtime.maxQueuedJobs` calls, 8 in rc.1 and 64 in rc.2, and one call over the limit fails with `RESOURCE_LIMIT`.
+
+</Accordion>
+<Accordion title="Going further: supplying your own clients" id="supply-your-own-clients">
+
+The endpoint form we used fills in a lot. The component form fills in nothing, which gives you full control: separate servers for scanning and submitting, a custom transport, or a wallet that never touches the network.
+
+```ts title="open-components.ts"
+import { createWalletClient } from '@zcashlabs/zcash.js';
+import type { LightClient, WalletStorage } from '@zcashlabs/zcash.js';
+
+export function openReadOnly(light: LightClient, storage: WalletStorage) {
+  return createWalletClient({
+    network: light.network,
+    light,
+    storage,
+    confirmations: { trusted: 3, untrusted: 3, allowZeroConfirmationShielding: false },
+    observation: { pollIntervalMs: 5000, maxBufferedUpdates: 16 },
+    recovery: { mode: 'offline' },
+  });
+}
+```
+
+Without `broadcaster` this wallet can't submit, even though it has `light`. Without `transactionPolicy` it can't plan payments, and without `light` it can't scan. If you leave out `recovery` in this form and pass a `light`, opening runs an online startup pass of up to 15 seconds that queries that server; `{ mode: 'offline' }` prevents it. The endpoint form defaults to offline, which is why our wallet made no requests when it opened.
+
+</Accordion>
+<Accordion title="Going further: proving parameters" id="proving-parameters">
+
+Ironwood proofs need no downloaded files. Sapling proofs, for any payment from or to Sapling, need two files, `sapling-spend.params` and `sapling-output.params`, about 51 MB together. Proving always happens locally; zcash.js has no remote proving service.
+
+In rc.1 on Node and in browsers, the files are bundled in the package, and browser bundlers emit them as assets. On React Native the app bundle carries none: you pass `proving: nativeProving({ directory })` and fill that directory with `downloadProvingParameters`. rc.1 has a known bug here. The wallet copies the proving options and loses the directory, so a Sapling proof can fail with `ASSET_UNAVAILABLE` even after a successful download. [Shipping a wallet](/docs/tools/zcashjs/shipping#react-native) explains how to stay safe on rc.1.
+
+In rc.2 only, Node and browsers download the files on the first Sapling proof from `https://download.z.cash/downloads/`, or from a `baseUrl` you choose, and check them against pinned SHA-256 hashes; Node caches them in `~/.cache/zcash.js/sapling-params`. Browsers can't read them from `download.z.cash`, which sends no CORS headers, so serve them yourself with `downloadedProving({ baseUrl })`. For offline use, the `@zcashlabs/zcash.js-sapling-params` package works with `proving: packagedProving(saplingParams)`. rc.2 also fixes the React Native directory bug.
+
+</Accordion>
+</Accordions>
+
+## Summary
+
+We opened a wallet on disk and gave it an account. The account and the signer are deliberately separate: the database keeps what lets Alice see her money, and only your code holds what lets her spend it, so each run rebuilds the signer from her phrase. We also gave Alice an Ironwood-only address, the kind the default policy expects.
+
+Next: [Syncing and balances](/docs/tools/zcashjs/sync) teaches the program to find Alice's money and show it.
+
+<Accordions>
+<Accordion title="Sources">
+- Output: run in the `node:24` Docker image (Node 24.23.0, Linux aarch64, `/usr/bin/flock` present) against `testnet.zec.rocks` with `1.0.0-rc.1` and `@scure/bip39`, from an empty folder with a fresh phrase from Listing 2, December 2026: Listing 1 on a fresh `./alice-wallet`, then the whole program twice.
+- Wallet runtime, storage and encryption: zcash.js `docs/api/wallet-runtime.md`.
+- Accounts, birthdays, signers and `restoreSigner`: `docs/api/accounts-signers.md`.
+- Addresses, receivers and the gap limit: `docs/api/receive-addresses.md`.
+- Endpoint defaults: `docs/api/examples/wallet-defaults.ts` and rc.1 `dist/src/wallet.js`.
+- React Native proving bug: rc.1 `dist/src/runtime/react-native-proving.js` registers the directory against the options object, which wallet construction copies; fixed for rc.2 per the repository's `CHANGELOG.md`.
+- rc.1 testnet sync stall: [Syncing and balances](/docs/tools/zcashjs/sync).
+</Accordion>
+</Accordions>

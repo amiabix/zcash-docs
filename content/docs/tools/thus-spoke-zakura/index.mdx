@@ -1,0 +1,167 @@
+---
+title: Getting started
+description: Install Thus Spoke Zakura, start a private Zcash chain on your machine, and make Alice pay Bob 1 ZEC.
+---
+
+Suppose you're writing code that sends or receives Zcash, and you want to try it. Where do you run it? Mainnet costs real money. Testnet is free, but it's shared with everyone, slow to fund, and you can't rewind it to see what your code does when a block disappears.
+
+What you want is a chain of your own: blocks when you ask for them, money when you need it, and the freedom to throw the whole thing away. That's what Thus Spoke Zakura gives you. In this chapter we'll install it, start a chain, and have Alice pay Bob 1 ZEC on it.
+
+## What Thus Spoke Zakura is
+
+Thus Spoke Zakura, or THS for short, runs a private Regtest chain on your machine. Regtest is a Zcash test network where blocks are made only when someone asks for one, with no proof-of-work delay. The command is `ths`.
+
+One command starts three services. [Zakura](/docs/learn/nodes-and-light-clients#full-nodes) is a Zcash full node, forked from Zebra. lightwalletd serves the chain to light wallets. And `ths-server` holds a development wallet and serves a dashboard and an HTTP API.
+
+<ThsTopology />
+
+We'll use two of the five development accounts it creates. Account 1 already has test funds. After it sends 1 ZEC, we'll ask Account 2 what arrived.
+
+THS calls one running set of these services an instance. An instance has a name, its own data and its own ports on your machine. It's also disposable. Stopping it deletes its chain, its keys and its wallet, and starting again gives you a fresh chain with the same accounts. That makes experiments repeatable: every new instance starts at height 103, with Account 1 holding 5 ZEC in the Ironwood pool and Accounts 2 to 5 empty.
+
+On this chain, every network upgrade through NU6.3 is active from height 1, so the shielded pool is [Ironwood](/docs/learn/value-pools). NU7 is also active from height 1, unless you choose a later height when you start the instance.
+
+<Callout type="warn" title="The keys are public">
+  The wallet comes from fixed entropy in the THS source: 32 zero bytes, which encode the well-known `abandon abandon … art` mnemonic, used with an empty passphrase. Every instance on every machine derives the same accounts, addresses and spending keys, and anyone can derive them too. Startup even prints the mnemonic and the spending keys of Accounts 1 to 5. Regtest coins have no value. Never send real ZEC to an address shown by THS, and never expose its services beyond `127.0.0.1`.
+</Callout>
+
+## Installing THS
+
+THS runs on macOS 12 or newer, and on Linux with glibc 2.35 or newer, on Intel or ARM. Install it with:
+
+```bash
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/zcashlabs/thus-spoke-zakura/main/install.sh | sh
+ths --version
+ths doctor
+```
+
+The installer puts the `ths` launcher in `~/.local/bin`, with the native runtime beside it under `.ths-runtime/<version>`. That runtime holds Zakura, lightwalletd, `ths-server` and the dashboard. The installer checks each release archive's SHA-256 digest before using it, and it needs neither Docker nor Python. The last line, `ths doctor`, checks the installed runtime without starting anything.
+
+If your shell then says `ths: command not found`, either the install stopped with an error, or `~/.local/bin` isn't on your `PATH`.
+
+## Starting an instance
+
+Now let's start a chain. Open a terminal and run:
+
+```console
+$ ths start --no-open
+default is ready 🌸
+  Dashboard    http://127.0.0.1:32805
+  Zakura RPC   http://127.0.0.1:18232
+  lightwalletd http://127.0.0.1:9067  (network=regtest, tls=false)
+  P2P          127.0.0.1:18233
+```
+
+`ths start` runs in the foreground, so keep this terminal open. Because we didn't give a name, the instance is called `default`. The `--no-open` flag stops THS from opening your browser, but the dashboard is running all the same. Running `ths` with no subcommand does the same as `ths start`.
+
+How long does it take? There's no fixed delay. The launcher prints the ready line once the server reports healthy, and the server only does that after startup has finished and the wallet has published its first view of the balances. A lot happens before then. THS creates the seed, six account records, the wallet database and a Zakura configuration, and prints a `DISPOSABLE REGTEST SECRETS` banner with the mnemonic and, for Accounts 1 to 5, each unified address and unified spending key. Account 1 is ZIP 32 account index 0, Account 2 is index 1, and so on. Then it starts Zakura, lightwalletd and `ths-server`, in that order.
+
+Finally it funds Account 1. A mining reward can't be spent until it has 100 confirmations, so startup mines past that point, moves a reward into a hidden treasury account, and pays Account 1 5 ZEC from it. That's why a fresh chain starts at height 103 rather than 0, with the wallet scanned to the same height.
+
+The four addresses in the ready line are fixed defaults, all on `127.0.0.1`. If one of those ports is taken, startup fails and tells you which one; THS never quietly picks another. The flag `--port-offset N` adds `N` to all four ports, where `N` is a multiple of 10. Because an instance might have been started with an offset, scripts should read the ports from `ths endpoints --json` rather than assume them.
+
+## A second terminal
+
+For the rest of this book, leave `default` running in its own terminal and do everything else from a second one. Open it now and load the instance's endpoints into shell variables:
+
+```bash
+eval "$(ths endpoints --env)"
+echo "$THS_API_URL"
+```
+
+For the default instance this prints `http://127.0.0.1:32805`. Later examples use `$THS_API_URL` for the dashboard and its API, and `$THS_ZAKURA_RPC_URL` for the node.
+
+## Alice pays Bob
+
+In this book, Alice is Account 1 and Bob is Account 2. Alice already has 5 ZEC and Bob has nothing, so let's have Alice pay Bob 1 ZEC:
+
+```bash
+TXID="$(ths --json wallet send --from 1 --to 2 --amount 1 --memo "hello from Regtest" \
+  | python3 -c 'import json,sys; print(json.load(sys.stdin)["txid"])')"
+echo "$TXID"
+ths wallet balances
+```
+
+The first command sends the payment. With `--json`, `ths` prints its result as JSON, and the short Python one-liner pulls out the transaction ID so we can keep it in `$TXID` for later. The `--source-pool` and `--destination-pool` options both default to `ironwood`, so this is a shielded payment from Alice's Ironwood balance to Bob's. Its memo travels encrypted inside Bob's note and never appears on the public chain.
+
+The last command prints each account's balances and addresses. Bob now has 1 ZEC in Ironwood. Alice has a little less than 4 ZEC, because she paid the fee on top of the 1 ZEC. Her change came back to her as a new Ironwood note.
+
+Notice that we never mined a block. By default, every payment mines its own confirming block and waits for the wallet to catch up. We'll see how to take control of mining in [Mining, sync and reorgs](/docs/tools/thus-spoke-zakura/mining-sync-reorgs).
+
+## Looking around
+
+While the instance runs, a few commands tell you about it:
+
+```bash
+ths status            # service state and endpoints; nonzero exit unless running
+ths endpoints --json  # machine-readable endpoints
+ths open              # open the dashboard
+ths list              # every known instance
+```
+
+`ths status` reports whether the services are up, but not the chain height or the wallet's state. When a script needs the node, lightwalletd and the wallet all settled at the same block, use `ths wait` instead.
+
+## Running a second instance
+
+Every instance wants the same four ports, so a second one needs a different name and a port offset:
+
+```console
+$ ths --name alice start --no-open --port-offset 10
+alice is ready 🌸
+  Dashboard    http://127.0.0.1:32815
+  Zakura RPC   http://127.0.0.1:18242
+  lightwalletd http://127.0.0.1:9077  (network=regtest, tls=false)
+  P2P          127.0.0.1:18243
+```
+
+You address it the same way from any other command, as in `ths --name alice status`. Each name has its own chain, wallet and cleanup. It does not have its own keys, though. The seed is the same everywhere.
+
+## Stopping an instance
+
+To end an instance, press Ctrl+C in its terminal, or run `ths --name alice stop` from another one. The launcher deletes that instance's processes or containers, chain, keys and wallet, and only reports success once it has checked that everything is gone. If cleanup fails, it keeps a file called `lifecycle-recovery.json`; [Troubleshooting](/docs/tools/thus-spoke-zakura/troubleshooting#reset-and-recovery) explains what to do with it.
+
+<Accordions>
+<Accordion title="Doing the payment from the dashboard">
+Every payment in this book can also be made from the dashboard. Run `ths open`, go to Wallet and select Send ZEC. Choose Account 1 and the Ironwood pool as the source, Account 2 and Ironwood as the destination, enter 1 as the amount and, if you like, a memo. Then select Send ZEC.
+
+As soon as the dialog knows the account and pool, it asks the server for a quote. The hint under the amount shows the spendable amount and the fee, and Max fills in the spendable amount. Afterwards, copy the transaction ID from Recent activity and set it in your second terminal with `TXID="paste-the-transaction-id-here"`, using the 64 hex characters.
+
+Pick one way or the other. The dashboard and the CLI each make a payment, so doing both pays Bob twice.
+</Accordion>
+<Accordion title="Going further: running in Docker">
+By default the services run as local processes from the installed runtime, and each writes its own log, which `ths logs` reads. With `--docker`, they run as containers instead:
+
+```bash
+docker version
+ths doctor --docker
+ths start --docker
+```
+
+Docker must answer without `sudo`. `--docker` pulls any missing images first, and `ths pull` does that ahead of time. The instance gets its own Docker network and volumes. Later commands such as `ths wallet`, `ths mine` and `ths stop` find each instance's backend on their own, so they take no `--docker` flag.
+
+Two `start` flags only apply to the native runtime and conflict with `--docker`. `--timeout`, 180 seconds by default, bounds startup, readiness and settlement together. `--runtime-dir DIR`, or the `THS_RUNTIME_DIR` variable, selects a runtime bundle you built yourself.
+</Accordion>
+<Accordion title="Going further: installer options">
+The installer reads four environment variables:
+
+- `THS_INSTALL_DIR` sets the destination directory, `~/.local/bin` by default.
+- `THS_VERSION` installs an exact release instead of the latest.
+- `THS_INSTALL_RUNTIME` is `native`, `docker` to pull images instead, or `none` for the launcher only. It defaults to `native`, except for releases up to 0.4.1, which have no native runtime and default to `docker`.
+- `THS_SKIP_IMAGE_PULL=1` skips the Docker image download.
+</Accordion>
+</Accordions>
+
+## Summary
+
+THS gives you a private Zcash chain that starts in one command and disappears when you stop it. A fresh instance is always the same: height 103, Alice with 5 ZEC in Ironwood, everyone else empty, and keys that the whole world knows. We installed it, started the `default` instance, and had Alice pay Bob 1 ZEC with a single command.
+
+That command hid a lot. Next, we'll open it up and see which service did what: [How an instance works](/docs/tools/thus-spoke-zakura/how-an-instance-works).
+
+<Accordions>
+<Accordion title="Sources">
+- Installer, platforms and installer variables: THS `install.sh` and `README.md`.
+- Startup, ready line, ports and lifecycle: THS `book/getting-started.md`, `crates/ths-cli/src/args.rs`, `crates/ths-cli/src/runtime/instance.rs`.
+- Fixed seed and the secrets banner: THS `crates/ths-server/src/db/schema.rs` and `crates/ths-server/src/bootstrap/config.rs`.
+- Wallet commands: THS `book/cli.md`.
+</Accordion>
+</Accordions>

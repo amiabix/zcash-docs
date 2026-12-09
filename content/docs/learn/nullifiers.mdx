@@ -1,0 +1,116 @@
+---
+title: Nullifiers
+description: How a shielded pool knows a note has been spent without knowing which note it was.
+---
+
+At the end of the last page, Alice could prove that her 3 ZEC note `cm₃` is in the commitment tree. That's enough to show the note exists. But it raises an awkward question. The tree only ever grows, so `cm₃` will still be in it tomorrow, and the day after. What stops Alice from proving the same thing again and spending her 3 ZEC twice?
+
+A transparent pool solves this the obvious way: when a coin is spent, it's crossed off a public list. A shielded pool can't do that. Crossing off `cm₃` would tell everyone which note Alice owned and exactly when she spent it, which is the very thing shielding is meant to hide.
+
+Zcash's answer is the nullifier. In this chapter we'll see what a nullifier is, why nobody can connect it to the note it came from, and how nodes and wallets use it.
+
+## A second public value
+
+Every note has two public values, and they appear at different times. When a note is created, the chain records its commitment. When the note is spent, the chain records its nullifier.
+
+<NullifierDerivation />
+
+Both come from the same note, but the nullifier also mixes in a secret: the owner's nullifier deriving key, `nk`. Without `nk`, the commitment and the nullifier look completely unrelated. So when `nf₃` turns up on the chain, an observer learns only that an Action published a nullifier. They can't tell that it belongs to `cm₃`, that it's Alice's, or even that it spent a real note rather than a dummy, which we'll meet below.
+
+The rule that stops double spending is now simple. Each pool keeps a set of every nullifier it has seen, and a node rejects any transaction that reveals a nullifier already in the set. If Alice tried to spend `cm₃` again, she'd have to reveal `nf₃` again, and the second transaction would be thrown out.
+
+So a shielded spend has to pass two separate checks. For a note that carries value, the proof shows the note is in the tree. The node checks that its nullifier is new. Neither check is enough on its own. A note worth zero is excused from the tree check, but it still has to reveal a correctly derived, new nullifier.
+
+## Who can compute a nullifier
+
+Because the nullifier depends on `nk`, it matters who holds that key. `nk` is derived from Alice's spending key, and it's part of her full viewing key. It isn't part of her incoming viewing key, and it can't be worked out from one.
+
+That gives each key a different view of Alice's money. With her spending key, she can spend. With her full viewing key, an auditor can compute the nullifiers of her notes and so see when each one is spent, though they still can't spend anything. With only her incoming viewing key, a payment service sees money arrive but never sees it leave. Everyone else just sees nullifiers appear, with no idea whose they are. [Keys and addresses](/docs/learn/keys-and-addresses) explains where these keys come from.
+
+## How the nullifier is made
+
+Alice's wallet computes the nullifier from her note and her key `nk`, and it gets the same nullifier every time. Besides `nk` and the commitment, the calculation uses a value carried inside the note called `ρ`, which is what makes the note unique. The circuit checks the calculation, so a spender can't publish a made-up nullifier. Ironwood uses exactly the same calculation as Orchard; the two pools are kept apart because each has its own nullifier set.
+
+## Where ρ comes from
+
+Now look at the output side of Alice's Action. Bob's new note takes its `ρ` from the nullifier Alice just revealed, `nf₃`.
+
+<RhoChain />
+
+Why go to this trouble? Imagine a dishonest sender who could make two different notes to you that ended up with the same nullifier. Both would look valid, so you'd accept both payments, but the moment you spent one, the other would become unspendable. The Zcash specification calls this a Faerie Gold attack, after fairy gold that vanishes when you try to use it.
+
+Chaining `ρ` to a revealed nullifier stops it. On a valid chain, revealed nullifiers never repeat within a pool, so every new note gets a fresh `ρ`. Two different notes could then share a nullifier only if someone broke the discrete logarithm problem the pool's security already rests on, so it's computationally infeasible rather than strictly impossible.
+
+## Filling empty slots
+
+In Ironwood, each Action spends at most one note and creates at most one note. Alice's payment creates two notes, one for Bob and one for her change, so it needs two Actions. But she's only spending one note. What goes on the spend side of the second Action?
+
+The wallet fills it with a dummy note: a note worth zero, made with a random key. Its nullifier is computed the same way as a real one, and it goes into the nullifier set like any other. Because the dummy's value is hidden, nobody can tell it from a real spend. So the chain shows two nullifiers for Alice's payment, and an observer can't tell which one spent `cm₃`.
+
+## Alice's payment, start to finish
+
+Let's put it all together.
+
+<PaymentFlow />
+
+Alice's wallet picks `cm₃` and proves it's in the tree. It reveals `nf₃` for the real spend and a second nullifier for the dummy, creates Bob's note and her change, and signs. The nodes check the proof and the signatures, check that both nullifiers are new, and record everything. Later, Bob's wallet finds his note by trying to decrypt new outputs, and Alice's wallet notices that one of the new nullifiers matches `nf₃`, so it marks her old note as spent.
+
+## How nodes check nullifiers
+
+A node checks nullifiers twice. When a transaction arrives for the mempool, the node checks it against the chain and against other pending transactions. Zakura does this before the expensive proof checks, so a double-spend attempt is cheap to reject. When a block arrives, the node checks every nullifier in it again, then adds them to the set.
+
+<NullifierChecks />
+
+If the chain reorganizes and a block is rolled back, its nullifiers come out of the set again.
+
+## How wallets use nullifiers
+
+A wallet uses nullifiers to notice when its own notes are spent, whether by this device or another one holding the same keys. When it finds a note, it computes and remembers that note's nullifier. Then, as it scans new blocks, it compares every revealed nullifier against its list. A match means that note is gone.
+
+That's also why a watch-only wallet needs the full viewing key to show a correct balance. With only an incoming viewing key, it sees notes arrive but never sees them leave.
+
+<Accordions>
+<Accordion title="Going further: reorgs">
+A reorganization replaces recent blocks, and a wallet has to undo what it learned from them.
+
+<ReorgCases />
+
+If only the block with Alice's payment is dropped, `cm₃` is unspent again until a new block spends it. If the block that gave Alice `cm₃` is dropped too, the note leaves her confirmed balance instead of becoming "unspent"; the wallet un-mines the transaction that created it rather than treating it as still hers to spend. SDKs handle this by rewinding to a common block and scanning again.
+</Accordion>
+<Accordion title="Going further: Sapling and Sprout">
+Sapling notes don't carry `ρ`. Instead, `ρ` is derived from the note's commitment and its position in the commitment tree, so a Sapling note's nullifier is only known once the note has a position. If a reorg re-mines the note at a different position, its nullifier changes. A pending spend of an already-mined Sapling note does reveal its nullifier straight away. Sprout derived nullifiers directly from the spending key. Sprout funds can't be spent since NU7, but nodes still keep the old Sprout nullifier set.
+</Accordion>
+<Accordion title="Going further: dummies in the Orchard pool">
+Since NU6.3, each Action in the Orchard pool must send its output back to the same receiver as the note it spends. That changes how dummies are built there: a dummy spend paired with a real output uses the account's own key instead of a random one. ZIP 326, still a Draft, also asks wallets to fill the dummy output of an Orchard spend with random bytes, so nobody holding the incoming viewing key can link the spend to the address. None of this affects Ironwood payments like Alice's.
+</Accordion>
+<Accordion title="Going further: the nullifier formula">
+For Orchard and Ironwood notes:
+
+```text
+nf = Extract_P( [ (Poseidon(nk, ρ) + ψ) mod q_P ] · K + cm )
+```
+
+`nk` is the nullifier deriving key and `cm` is the note commitment. `ρ` and `ψ` are carried inside the note: `ρ` makes it unique and `ψ` is extra randomness. `K` is a fixed base point on the Pallas curve, `q_P` is the order of Pallas's base field, and `Extract_P` takes a point's x-coordinate.
+</Accordion>
+<Accordion title="Going further: quantum recoverability">
+ZIP 2005 added quantum-recoverable notes to Ironwood. It doesn't change how nullifiers are computed, and `nk` is the same either way. It changes how the commitment's randomness is derived, and since the commitment is an input, the nullifier changes along with it.
+</Accordion>
+</Accordions>
+
+## Summary
+
+A nullifier is a note's second public value. It appears when the note is spent, and only someone holding `nk` can connect it to the note. Each pool keeps a set of revealed nullifiers and rejects repeats, which is how Zcash stops double spending without saying what was spent. Wallets use the same nullifiers to notice when their own notes leave.
+
+For your own code, the practical points are short. Give a watch-only wallet a full viewing key if it needs to show balances. Treat "spent" as something that can change after a reorg. And remember that anyone with a full viewing key, or a server that builds proofs for you, can see when your notes are spent.
+
+Next, we'll look at where `nk` and the other keys come from: [Keys and addresses](/docs/learn/keys-and-addresses).
+
+<Accordions>
+<Accordion title="Sources">
+- Nullifier sets, consensus rules, derivation and the Faerie Gold attack: the [Zcash Protocol Specification](https://zips.z.cash/protocol/protocol.pdf).
+- Separate Ironwood nullifier set: [ZIP 229](https://zips.z.cash/zip-0229).
+- Orchard-pool dummies: [ZIP 2006](https://zips.z.cash/zip-2006) and [ZIP 326](https://zips.z.cash/zip-0326) (Draft).
+- Quantum recoverability: [ZIP 2005](https://zips.z.cash/zip-2005).
+- Node checks: Zakura's `zakura-consensus`, `zakura-state` and `zakura-mempool` crates.
+</Accordion>
+</Accordions>

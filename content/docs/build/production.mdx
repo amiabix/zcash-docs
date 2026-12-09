@@ -1,0 +1,155 @@
+---
+title: Go to production
+description: The last walk-through before Mainnet, covering endpoints, birthdays, keys and backups, privacy, fees and expiry, reorganizations, upgrades and what to watch.
+---
+
+Everything so far ran on a chain we could throw away. Mainnet is different in three ways. The money is real, the chain isn't ours to rewind, and the rules change on a schedule we don't control. This chapter walks through what to check before launch, one area at a time. Most of it you've already met; here it comes together.
+
+## Network and endpoints
+
+zcash.js defaults to Mainnet. Its presets carry the genesis hashes and activation heights through NU7, which activates at height 3,543,405 on Mainnet and 4,465,026 on Testnet. They're pinned to the SDK release rather than downloaded, so a future upgrade will need an SDK update.
+
+Pick a lightwalletd you trust for its view of the chain: your own, behind your own [node](/docs/build/run-a-node), or a public one such as `zec.rocks:443`. It must serve the network you configured, because the SDK doesn't detect or switch chains for you. Use TLS everywhere outside Regtest. Opening a persistent Mainnet wallet then looks like this:
+
+```ts title="wallet.ts"
+import { createWalletClient } from '@zcashlabs/zcash.js';
+
+export async function openMainnetWallet(endpoint: string, path: string, key: Uint8Array) {
+  return createWalletClient(endpoint, {
+    network: 'mainnet',
+    storage: { kind: 'node-filesystem', path, encryptionKey: key },
+  });
+}
+```
+
+Choose the transport together with the endpoint. In zcash.js 1.0.0-rc.1 on Node, an endpoint with no custom `fetch` uses native gRPC, but passing a `fetch` selects gRPC-Web on every platform, so that endpoint must speak gRPC-Web. Browsers always need gRPC-Web with CORS. React Native support differs between SDK releases, so check the [platforms page](/docs/tools/zcashjs/shipping) for the version you pin.
+
+## Birthdays
+
+An account's birthday decides where scanning starts. Too late and the wallet misses funds; too early and every restore scans years of blocks. See [How a wallet syncs](/docs/learn/nodes-and-light-clients#how-a-wallet-syncs). A new account takes its birthday from the wallet's last completed sync, so store each account's `birthdayHeight` with its backup.
+
+On restore, ask the user for a height at or before the account's first activity and pass it to `resolveBirthday({ light, firstScanHeight })`. A `'fullScan'` works too, but it's expensive, so keep it for when nothing better is known. Restored seeds from before Ironwood may also hold legacy Orchard funds. zcash.js counts them in `total` and reports them in `unsupportedLegacy`, but can never spend them, so warn the user and send them back to the wallet the funds came from.
+
+## Keys, storage and backups
+
+Your app owns the seed phrase. Generate it with a vetted BIP39 library and a secure random source, have the user confirm the backup, and never log it. Encrypt the wallet database by passing a 32-byte `encryptionKey` with persistent storage, either derived from a password with a memory-hard KDF or kept as a random key in the platform's secure storage. Persistent Node wallets currently need Linux, because the storage lock uses `flock`, and `memory` storage loses everything on close, including the records needed to recover an interrupted payment.
+
+Back up the seed and the birthday, but know that they aren't enough. The database also holds things a seed can't bring back, such as the addresses you handed out and payments in flight. On Linux, copy it only with the closed-wallet procedure in the [zcash.js docs](/docs/tools/zcashjs/operations-and-errors). Back up your application's own records at the same moment: order and deposit-address assignments, the deposit ledger, refund reservations, and the mapping from each withdrawal to its attempts and operation IDs. A wallet restored without them can see the money but not whose it is.
+
+Then rehearse. Restore wallet and application data into a fresh environment, sync once, and check that the first pass neither credits a deposit again nor starts a payment again. And keep signers only where they're needed: a server that only watches for payments imports a view-only account, as in [When shop payments go wrong](/docs/build/shop-failures#keep-spending-keys-off-the-shop-server).
+
+## Privacy defaults
+
+Shielded is the default to keep. Issue Ironwood-only addresses with `transparent: 'omit'`; zcash.js's default policy spends only Ironwood and sends change there. Make every pool crossing deliberate, because shielding and unshielding reveal amounts; see the [privacy model](/docs/learn/privacy-model). Never upload viewing keys just to sync.
+
+Reading a memo means fetching the full transaction, which shows the server a transaction you care about, and ZIP 307 says wallets must tell users so. If your users need their IP address hidden, pass a `fetch` that routes through Tor or a proxy you trust. zcash.js has no built-in Tor, and remember that a custom `fetch` switches the light client to gRPC-Web.
+
+## Fees, expiry and retries
+
+Let the SDK compute ZIP 317 fees rather than hard-coding a flat fee, and cap them with `maxFee` wherever an operator, not a user, approves payments. ZIP 2009, which would cut the marginal fee to 1,000 zatoshis, is only Proposed.
+
+Choose an expiry on purpose. zcash.js defaults to 80 blocks after the target height, while ZIP 218 recommends 120 from NU7 on. At 25-second blocks, 120 blocks is about 50 minutes. Give every payment you intend to make once its own idempotency key, recorded before signing. And reconcile before you replace anything: a timeout isn't a failure, and the right move is to rebroadcast the same bytes until the expiry height passes. [When a send goes wrong](/docs/learn/transactions#when-a-send-goes-wrong) explains why, and [Recover an attempt](/docs/build/exchange-failures#recover-an-attempt) shows the rules in code.
+
+## Reorganizations
+
+Pick a confirmation depth for each level of risk and set it explicitly. Then expect confirmed things to become unconfirmed: a reorganization can set a transaction's `minedHeight` back to `null`. A wallet sync rewinds on its own when a block it holds no longer matches the server. A server whose tip is merely lower looks the same as one that's lagging, though, so after a rollback you know about, call `wallet.rewind({ height })` yourself. Test all of this with `ths reorg --depth N` and `ths rollback --depth N` on a [local chain](/docs/build/local-chain#controlling-the-chain).
+
+## Upgrades
+
+Watch the next upgrade. NU8, in [ZIP 280](https://zips.z.cash/zip-0280), is a Draft, and proposals in it, such as closing Sapling to new value in [ZIP 219](https://zips.z.cash/zip-0219), would change what your wallet may do. Ship SDK and node updates before activation heights, because every transaction is bound to a branch ID; see [Network upgrades](/docs/learn/network-upgrades).
+
+Treat SDK upgrades as database migrations. zcash.js migrates the wallet database forward on first open and never back, so an older build then fails with `MIGRATION_REQUIRED`. Migrating databases from older SDK versions isn't yet qualified, so test on a copy of a real wallet. On React Native, never change the SDK version in an over-the-air update.
+
+## Test across an upgrade boundary
+
+The most useful rehearsal is a payment that straddles an upgrade. Thus Spoke Zakura can start a chain where NU7 activates later than height 1. The instance becomes ready under NU6.3 rules, and NU7 activates when you mine to the height you chose:
+
+```bash
+ths --name boundary start --no-auto-mine --nu7-height 150
+```
+
+Your network definition must use the same schedule, or zcash.js will pick the wrong branch ID:
+
+```ts title="boundary.ts"
+import {
+  createWalletClient, defineNetwork, encodeNetworkParameters, getConsensusContext, httpTransport, readGenesisHash,
+} from '@zcashlabs/zcash.js';
+
+// Matches `ths start --nu7-height 150`: everything through NU6.3 at 1, NU7 at 150.
+export async function boundaryNetwork(rpcUrl: string) {
+  const transport = httpTransport(rpcUrl, {
+    sourceId: 'ths-rpc', timeoutMs: 15_000,
+    readRetry: { attempts: 2, delayMs: 100 }, maxResponseBytes: 4 * 1024 * 1024,
+  });
+  const network = await defineNetwork({
+    identity: 'ths-nu7-150',
+    genesisHash: await readGenesisHash(transport),
+    ...encodeNetworkParameters({
+      encoding: 'regtest',
+      Overwinter: 1, Sapling: 1, Blossom: 1, Heartwood: 1, Canopy: 1,
+      Nu5: 1, Nu6: 1, Nu6_1: 1, Nu6_2: 1, Nu6_3: 1, Nu7: 150,
+    }),
+  });
+  const before = getConsensusContext({ network, targetHeight: 149 }).branchId; // NU6.3
+  const after = getConsensusContext({ network, targetHeight: 150 }).branchId; // NU7
+  return { network, before, after };
+}
+```
+
+Here `before` is `0x37a5165b`, the NU6.3 branch ID, and `after` is `0x77190ad9`, the NU7 one. Pass `rpcUrl` from `ths --name boundary endpoints --json`, then open the wallet on that instance's lightwalletd with `network`, as in [the first payment](/docs/build/first-payment).
+
+<UpgradeBoundaryTest />
+
+Then walk Alice's payment across the line.
+
+<Steps>
+<Step>
+### Plan a payment just before activation
+
+Mine to about height 145 and have Alice's wallet make a proposal, but don't send it yet. A proposal binds its consensus context, so `proposal.context.branchId` is the NU6.3 ID.
+</Step>
+<Step>
+### Cross the boundary
+
+Run `ths --name boundary mine 10` and sync. The chain is now under NU7, and anything that commits to the NU6.3 branch ID can no longer be mined.
+</Step>
+<Step>
+### Check that your app recovers
+
+Try to send the old proposal. Your app must not report the payment as done. Inspect the recorded operation first, as in [Recover an attempt](/docs/build/exchange-failures#recover-an-attempt): `operations.abandon` applies only while the proposal is unbuilt, and a failed `send` can leave a signed operation behind. If it's unbuilt, abandon it, propose again, and confirm that the new `proposal.context.branchId` is the NU7 ID.
+</Step>
+<Step>
+### Count Bob's payments
+
+Send the replacement, mine a few blocks with `ths --name boundary mine 3`, and sync Bob's wallet. Count the outputs Bob received for this payment: you should find exactly one payment of 1 ZEC. Record its transaction ID beside the original operation's final state, and note what your SDK version did at each step. Then repeat the whole rehearsal with `ths --name boundary rollback` and `ths --name boundary reorg` across height 150; THS allows both directions.
+</Step>
+</Steps>
+
+## What to watch
+
+zcash.js writes no logs, so log from your app: error codes, operation IDs and heights, but never raw errors, keys, seeds, addresses or memos. Watch sync lag by comparing the node's tip with the wallet's `scan.fullyScannedHeight`, and show users when they differ. Watch payments that need attention by listing operations and alerting on `phase: 'needsAttention'`, and on `wallet.recovery.lastError` after startup. And watch the node itself: probe `/ready`, scrape its metrics, and alert when `getblockchaininfo` reports an unexpected `consensus.chaintip` around an upgrade. "Going further" in [Run a node](/docs/build/run-a-node) has the details.
+
+<Accordions>
+<Accordion title="Going further: private retrieval">
+zcash.js can check transaction status, recover payments and fetch note data over private information retrieval, PIR, opted into per feature. Public PIR servers exist for Mainnet only. PIR hides what you ask for, not your IP address.
+</Accordion>
+</Accordions>
+
+## Summary
+
+Going live is mostly about the things a throwaway chain let us ignore. Point the wallet at a server you trust, over TLS, with the transport that server speaks. Store birthdays and back up the application's records alongside the wallet, then prove the restore works. Keep shielded defaults and signers where they belong, let the SDK pick fees, and treat timeouts as something to reconcile, not retry. Finally, rehearse a reorganization and an upgrade boundary on Regtest before Mainnet does it for you.
+
+Next: the full SDK in [zcash.js](/docs/tools/zcashjs), and every constant, RPC method and ZIP in the [Reference](/docs/reference).
+
+<Accordions>
+<Accordion title="Sources">
+- Presets and NU7 heights: zcash.js `docs/api/networks-amounts.md`; [ZIP 259](https://zips.z.cash/zip-0259).
+- rc.1 transport selection: zcash.js 1.0.0-rc.1 `dist/src/grpc.js`.
+- Birthdays, `resolveBirthday` and legacy Orchard: zcash.js `docs/api/accounts-signers.md`, `docs/api/queries.md`.
+- Storage, encryption and `flock`: zcash.js `docs/api/wallet-runtime.md`, `docs/api/platforms.md`.
+- Memo disclosure: [ZIP 307](https://zips.z.cash/zip-0307). Fees: [ZIP 317](https://zips.z.cash/zip-0317), [ZIP 2009](https://zips.z.cash/zip-2009). Expiry: [ZIP 218](https://zips.z.cash/zip-0218).
+- Migrations and `MIGRATION_REQUIRED`: zcash.js `docs/api/upgrading.md`.
+- Branch IDs at heights 149 and 150: computed with zcash.js 1.0.0-rc.1.
+- THS `--nu7-height`, `reorg` and `rollback`: Thus Spoke Zakura `book/cli.md`.
+</Accordion>
+</Accordions>

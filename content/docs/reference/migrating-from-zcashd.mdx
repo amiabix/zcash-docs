@@ -1,0 +1,132 @@
+---
+title: Migrating from zcashd
+description: What replaced z_sendmany, zcash.conf, wallet.dat, the payment API and the rest of the zcashd-era toolkit, and what no longer exists.
+---
+
+If you ran `zcashd`, you'll remember how simple the picture was. One C++ process did everything. It followed the chain, kept your keys in `wallet.dat`, and gave you a wallet API over JSON-RPC: `z_sendmany` to pay, `z_getbalance` to check, and so on. Most older tutorials assume that picture, including the original Zcash documentation.
+
+That picture has ended. `zcashd` never implemented NU6.3, so from NU6.3 onward it can't follow the consensus chain. The full validators today are nodes descended from Zebra, such as [Zakura](/docs/reference/zakura-rpc), and those nodes have no wallet at all. The wallet moved into your application. An SDK holds the keys, scans compact blocks from lightwalletd, and builds and signs transactions on your own machine.
+
+In this chapter we'll walk through that move: the choice you have to make first, how to get existing funds out of the old wallet safely, and what happens to your node and your wallet code. The tables at the end map each old command to its replacement.
+
+<ZcashdBeforeAfter />
+
+## Two ways forward
+
+The first decision is whether to move now or to bridge for a while.
+
+Moving now means running Zakura as your node, lightwalletd for wallet sync, and a wallet SDK such as [zcash.js](/docs/tools/zcashjs) inside your app. This is the only path that can use Ironwood, which is where shielded payments land today.
+
+Bridging is for integrations that can't change yet. Zakura can run in front of a patched `zcashd` that acts as a P2P sidecar, keeping the old wallet RPCs alive for transparent and Sapling funds only. The sidecar can never touch Ironwood, and since NU6.3 it rejects every Orchard operation. So treat it as a bridge you cross, not a place to live. [zcashd-compat mode](/docs/reference/zakura-rpc#zcashd-compat-mode) explains how to set it up.
+
+## Moving existing funds first
+
+Let's start with the money already sitting in your old wallet, because where it can go decides what kind of address you ask the new wallet for. What you can do with it depends on which pool it's in.
+
+Sapling funds are the common case. The compat sidecar can still spend them, but it refuses anything that touches Orchard or Ironwood. Your new wallet's default address has an Orchard receiver, so sending there would fail. Instead, ask the new wallet for a Sapling-only address. In zcash.js, that's `wallet.addresses.next` with the request `{ format: 'unified', transparent: 'omit', sapling: 'require', ironwood: 'omit' }`. Then pay that address from the sidecar with `z_sendmany`, just as you always did, and give the new wallet a policy that can later spend Sapling.
+
+Transparent funds work the same way. Send them through the sidecar to a transparent address or a Sapling-only address of your new wallet. Transparent coinbase outputs are the exception: they can only be spent by a transaction with no transparent outputs, so send those to the Sapling-only address.
+
+Legacy Orchard funds are harder. The sidecar rejects every Orchard operation since NU6.3, including spending notes you already have, so it can't move them. zcash.js shows restored Orchard funds as `unsupportedLegacy` and can't spend them either. You need a wallet that spends Orchard notes into Ironwood, and none of our sources name one that does so today.
+
+Sprout funds can't move at all. They could only be spent by v4 transactions, and v4 has been invalid since NU7. The funds aren't burned, but no transaction can spend them now.
+
+<Callout type="warn" title="Keep three backups until you're done">
+Before the first transfer, keep three separate backups. They protect different things, and none replaces another. The original `wallet.dat` holds the old keys and transaction data, and a new seed phrase can't recover those keys; `zcash-cli backupwallet` is one way to copy it. The new wallet's seed phrase is the destination's spending authority, and zcash.js doesn't generate or back it up for you. The new wallet's database holds the operation journal that lets you resume an interrupted send safely, which the seed phrase alone can't restore. Keep `wallet.dat` until every pool in it is empty or written off.
+</Callout>
+
+## Replacing the node
+
+Swapping the node is the easy part. You start `zakurad` instead of `zcashd`, and `zcash.conf` becomes a TOML file. Most settings have a direct counterpart, which the [node table](#node-and-configuration) lists.
+
+Two things will feel different. First, RPC is off until you set `[rpc] listen_addr`, and there's no `rpcuser` or `rpcpassword`; Zakura uses a cookie file instead. Second, you no longer have to turn on the explorer queries. Zakura always serves `getaddressbalance`, `getaddresstxids` and `getaddressutxos`, so `insightexplorer=1` has nothing to do.
+
+Many chain queries keep their names, like `getblock`, `getrawtransaction` and `sendrawtransaction`. Check the [method tables](/docs/reference/zakura-rpc#methods) before you assume one exists, though. A few explorer queries, such as `getaddressdeltas` and `getspentinfo`, aren't in Zakura, and you'll need an indexer for them.
+
+## Replacing the wallet
+
+This is the real change. There's no wallet on the node any more, so every `z_*` wallet call in your code becomes a call to an SDK running in your app.
+
+Let's follow Alice. With `zcashd`, she'd call `z_getnewaddress` to get an address, wait for funds, and call `z_sendmany` to pay Bob 1 ZEC. With zcash.js, she creates an account from a seed phrase with `wallet.accounts.create`, gets a unified address with `wallet.addresses.next`, and pays with `wallet.send({ accountId, to, amount, idempotencyKey })`. Her keys never leave her app, and the node only ever sees the finished transaction.
+
+A few habits from the `zcashd` days need to change along the way. Once the old funds are moved, give out unified addresses with an Orchard receiver for incoming payments, so they land in Ironwood. Stop hard-coding fees; pay the [ZIP 317](https://zips.z.cash/zip-0317) conventional fee of 5,000 zatoshis per logical action, which is at least 10,000. And don't assume an expiry: [ZIP 218](https://zips.z.cash/zip-0218) recommends 120 blocks since NU7, but zcash.js defaults to 80, so set it yourself if you need a particular window.
+
+Waiting for a payment changes too. Instead of polling `z_getoperationstatus`, you call `pending.wait()` while the wallet keeps syncing. If it times out, don't send again. [Resume the recorded operation](/docs/tools/zcashjs/operations-and-errors#finding-the-record) instead, so the same payment isn't made twice.
+
+## What's gone, and what stays
+
+Some things from the `zcashd` world are simply gone. `zcashd` no longer validates the chain on its own; a compat sidecar checks blocks that Zakura relays, but Zakura is the consensus node. v4 transactions of any kind are invalid, even transparent-only ones, and re-signing doesn't help, so rebuild them as v5 or v6. No transaction can add value to Orchard, and a shielded coinbase now goes to Sapling or Ironwood. Blocks arrive every 25 seconds instead of 75, so a day is about 3,456 blocks instead of 1,152. And you can't mine against `zcashd`; the sidecar answers `getblocktemplate` and `submitblock` with `-32601`.
+
+Plenty still applies, though. Transparent addresses and scripts, Sapling addresses and keys, ZIP 32 derivation, unified addresses, [ZIP 321](https://zips.z.cash/zip-0321) payment URIs and the 512-byte memo all work as before. So does the old privacy advice: shield by default, never reuse a transparent address, and remember that a light-wallet server can see your IP address and timing. [Privacy model](/docs/learn/privacy-model) goes into that.
+
+## If you used X, now do Y
+
+Here are the replacements in one place, for when you're working through your code line by line.
+
+### Existing funds
+
+| Funds in the old wallet | How to spend them today | Notes |
+| --- | --- | --- |
+| Transparent | Through a compat sidecar, to a destination the sidecar can pay: a transparent address of your new wallet, or a Sapling receiver. Never a unified address with an Orchard receiver | Spending transparent coinbase outputs needs a transaction with no transparent outputs, so send those to Sapling |
+| Sapling | Through a compat sidecar, to a Sapling receiver of your new wallet | The sidecar refuses any payment involving Orchard or Ironwood, so the default address with an Orchard receiver will fail. In zcash.js, request a Sapling-only address with `{ format: 'unified', transparent: 'omit', sapling: 'require', ironwood: 'omit' }`, and use a policy that can later spend Sapling |
+| Orchard, legacy | Not through the sidecar, which rejects every Orchard operation from NU6.3, including spends of existing notes. zcash.js shows restored Orchard funds as `unsupportedLegacy` and can't spend them | Needs a wallet that spends Orchard notes into Ironwood. [ZIP 318](https://zips.z.cash/zip-0318), a draft, describes doing it without linking notes, and Zakura's docs point to the Z3 stack: Zallet, Zaino and librustzcash. These sources don't name a wallet that does it today |
+| Sprout | None. Sprout moves only in v4 transactions, which are invalid since NU7 | The funds aren't burned, but no transaction can spend them now. `z_setmigration` and the Sprout-to-Sapling migration of [ZIP 308](https://zips.z.cash/zip-0308) can no longer run |
+
+### Node and configuration
+
+| If you used | Now |
+| --- | --- |
+| `zcashd` as your full node | `zakurad start`, from [Zakura](https://github.com/zakura-core/zakura) |
+| `zcash.conf` | Zakura's TOML config, or `ZAKURA_`-prefixed environment variables |
+| `testnet=1` or `regtest=1` | `[network] network = "Testnet"` or `"Regtest"` |
+| `rpcbind` and `rpcport` | `[rpc] listen_addr = '127.0.0.1:8232'`. RPC is off until you set it |
+| `rpcuser` and `rpcpassword` | Cookie auth, on by default: send the `.cookie` file's contents as HTTP Basic credentials |
+| `addnode=` | `[network] initial_mainnet_peers` or `initial_testnet_peers` |
+| Mining with `getblocktemplate` on zcashd | `[mining] miner_address` and Zakura's `getblocktemplate` |
+| The data directory `~/.zcash/` | Zakura's state cache directory, `[state] cache_dir` |
+| `experimentalfeatures=1` and `insightexplorer=1` | Nothing to enable: Zakura always serves `getaddressbalance`, `getaddresstxids` and `getaddressutxos` |
+| lightwalletd backed by `zcashd` | lightwalletd backed by Zakura over JSON-RPC |
+
+### Wallet operations
+
+| If you used | Now |
+| --- | --- |
+| `wallet.dat` holding your keys | A seed phrase you store, from which the SDK derives [ZIP 32](https://zips.z.cash/zip-0032) accounts. In zcash.js: `wallet.accounts.create` or `accounts.import`; see [Accounts and addresses](/docs/tools/zcashjs/open-wallet) |
+| `z_getnewaddress` or `getnewaddress` | For new incoming payments, issue a unified address with an Orchard receiver, so they land in Ironwood. For a transfer from a compat sidecar, use a Sapling-only address instead; see [Existing funds](#existing-funds). In zcash.js: `wallet.addresses.next` |
+| `z_sendmany` | Build, sign and submit in the SDK. In zcash.js: `wallet.send({ accountId, to, amount, idempotencyKey })`; see [Send and shield](/docs/tools/zcashjs/send-and-shield) |
+| `z_getoperationstatus` or `z_getoperationresult` | The SDK's pending-payment handle and operation journal. In zcash.js: `pending.wait()` while the wallet keeps syncing, and [resume the recorded operation](/docs/tools/zcashjs/operations-and-errors#finding-the-record) after a timeout instead of sending again |
+| `z_shieldcoinbase` or `z_mergetoaddress` | Shield transparent funds into Ironwood. In zcash.js: `wallet.shield({ toPool: 'ironwood', ... })` with a policy that allows owned transparent inputs |
+| `z_listunspent` and other balance calls | Scan, then ask the SDK. In zcash.js: `wallet.getBalance`, `listNotes`, `listUtxos` |
+| `z_listreceivedbyaddress`, to read memos | The SDK's history. In zcash.js: `wallet.getHistory`, `wallet.getTransaction` |
+| Sharing a viewing key | Export a unified full or incoming viewing key, `uview…` or `uivk…`. In zcash.js: `viewing.export`, which requires an explicit acknowledgement |
+| A watch-only wallet | Import a unified full viewing key as a view-only account. In zcash.js: `accounts.import({ viewingKey, viewOnly: true, ... })` |
+| `z_exportkey`, `z_importkey` or `z_exportwallet` | Back up the seed phrase. No ZIP specifies recovering a `zcashd` HD seed in another wallet; ZIP 332, "Wallet Recovery from zcashd HD Seeds", is only reserved. So move funds by sending them |
+| Memos as hex through `zcash-cli` | Pass the memo to the SDK. "No memo" is `0xF6` followed by zeros, not 512 zero bytes, per [ZIP 302](https://zips.z.cash/zip-0302), a draft |
+| Hard-coded fees; the old `z_shieldcoinbase` default was 0.001 ZEC | The [ZIP 317](https://zips.z.cash/zip-0317) conventional fee, 5,000 zatoshis per logical action, at least 10,000 |
+| A default expiry of 20 or 40 blocks | [ZIP 218](https://zips.z.cash/zip-0218) recommends 120 blocks after the target height from NU7, but SDKs choose their own, and zcash.js defaults to 80. Set it explicitly if you need a specific window |
+
+### Chain data
+
+| If you used | Now |
+| --- | --- |
+| `getrawtransaction`, `getblock`, `sendrawtransaction`, `z_gettreestate` | The same names on Zakura. `z_gettreestate` adds an `ironwood` tree, verbose transactions add an `ironwood` field when they have Ironwood data, and `sendrawtransaction` still returns a txid string. Check parameter names and defaults in the [method tables](/docs/reference/zakura-rpc#methods) |
+| `getaddressdeltas`, `getaddressmempool`, `getspentinfo`, `getblockhashes`, `getblockdeltas`, from insight explorer | Not in Zakura. Use an indexer, or Zakura's indexer gRPC streams |
+| The zcashd "Payment API" docs | [Zakura JSON-RPC](/docs/reference/zakura-rpc) for chain data, your SDK for wallet operations, [ZIP 321](https://zips.z.cash/zip-0321) for payment requests |
+| ZMQ block and transaction notifications | The closest match is Zakura's indexer gRPC streams, for the tip, the non-finalized state and the mempool. ZMQ itself only exists on a compat sidecar |
+
+## Summary
+
+Leaving `zcashd` means splitting one process into three parts. Zakura validates the chain, lightwalletd serves compact blocks, and an SDK in your app holds the keys, builds transactions and signs them. So the work is mostly in your wallet code: every `z_*` call becomes an SDK call, seed phrases replace `wallet.dat`, and shielded payments go to Ironwood through the Orchard receiver of a unified address.
+
+If you can't move everything at once, a compat sidecar can bridge transparent and Sapling flows while you drain them. Plan for Orchard funds separately, and keep `wallet.dat` until you're done.
+
+Next, the terms used on these pages: [Glossary](/docs/reference/glossary).
+
+<Accordions>
+<Accordion title="Sources">
+- `zcashd`-era names, `wallet.dat` contents and `backupwallet`: the old Zcash documentation, `zcash-rtd`.
+- `zcashd` and NU6.3: [ZIP 258](https://zips.z.cash/zip-0258). v4 and Sprout: [ZIP 2003](https://zips.z.cash/zip-2003). Coinbase pools: [ZIP 213](https://zips.z.cash/zip-0213). ZIP statuses at zcash/zips commit `31fabec`.
+- Zakura config, methods and compat mode: Zakura commit `bc77ed7` (8 December 2026), including `docs/zcashd-compat.md`.
+- zcash.js calls: the repository at 1.0.0-rc.2. The 80-block expiry default is also in the published 1.0.0-rc.1 package. Backups: [Operations and errors](/docs/tools/zcashjs/operations-and-errors#backups).
+</Accordion>
+</Accordions>

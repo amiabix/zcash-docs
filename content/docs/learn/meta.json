@@ -1,0 +1,19 @@
+{
+  "title": "Learn",
+  "description": "How Zcash works",
+  "root": true,
+  "pages": [
+    "index",
+    "---The model---",
+    "value-pools",
+    "notes-and-commitments",
+    "nullifiers",
+    "keys-and-addresses",
+    "---One payment---",
+    "transactions",
+    "nodes-and-light-clients",
+    "privacy-model",
+    "---How it changes---",
+    "network-upgrades"
+  ]
+}

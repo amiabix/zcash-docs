@@ -1,0 +1,504 @@
+---
+title: Exchange integration
+description: Build a tiny exchange on the local chain that gives each user a deposit address, credits deposits once and pays a withdrawal.
+---
+
+A shop only receives. An exchange, or any service that holds money for its users, has to work in both directions. When Alice deposits, her account must be credited exactly once, and only when the deposit is deep enough in the chain. When she withdraws, she must be paid exactly once, even if something breaks halfway through.
+
+This time Bob runs a small exchange. In this chapter we'll build the simplest version that does both jobs correctly on the local chain: Alice deposits 1 ZEC, Bob's exchange credits her, and then she withdraws half of it. The [next chapter](/docs/build/exchange-failures) makes it survive crashes and reorganizations.
+
+<ExchangeFlows />
+
+The top half of the picture is a deposit and the bottom half is a withdrawal. For now, we'll follow the simple paths. The detour on the right, paying a TEX address, comes up later.
+
+## What an exchange runs
+
+A wallet trusts its lightwalletd for its view of the chain, as described in [the light client's trust model](/docs/learn/nodes-and-light-clients#the-light-clients-trust-model). When you hold other people's money, that server should be yours. So a production exchange runs three things: a Zakura node that validates every block and answers RPC, a lightwalletd that follows it, and a zcash.js wallet on that lightwalletd that holds the deposit accounts and signs withdrawals. [Run a node](/docs/build/run-a-node) sets up the first two. Persistent zcash.js wallets in Node currently need Linux, because the storage lock uses `flock`.
+
+On the local chain, Thus Spoke Zakura plays the first two parts for us, and our wallet is in memory.
+
+## Setting up
+
+We'll build on the first-payment program again. Copy `first-payment.mts` to `exchange.mts`, and replace its import block with Listing 1.
+
+```ts title="Listing 1"
+import {
+  blockHash, createWalletClient, defineNetwork, encodeNetworkParameters, formatZec, parseZec,
+} from '@zcashlabs/zcash.js';
+import type { AccountId, MemorySigner, SignerBinding, WalletClient } from '@zcashlabs/zcash.js';
+import { withTestTHS } from '@zcashlabs/zcash.js/testing';
+```
+
+Keep the first-payment program's Listing 1, which starts the chain, and its Listing 2, which opens the wallet and defines `sync`, but delete the two lines in Listing 2 that declare `signer` and `binding`. What changes is the accounts. In the first-payment program only Alice could sign. Here both Alice and Bob's exchange will send money, so both keep their signers. Replace the first-payment program's Listing 3, and everything after it up to the final `});`, with Listing 2.
+
+```ts title="Listing 2"
+  // Public BIP39 test phrases. Never use them outside a test chain.
+  const ALICE_PHRASE = 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about';
+  const BOB_PHRASE = 'legal winner thank year wave sausage worth useful legal winner thank yellow';
+  const bytes = (phrase: string) => new TextEncoder().encode(phrase);
+
+  const signers: MemorySigner[] = [];
+  const bindings: SignerBinding[] = [];
+  try {
+    await sync();
+    const open = async (phrase: string, name: string) => {
+      const created = await wallet.accounts.create({ mnemonic: bytes(phrase), name });
+      signers.push(created.signer);
+      const binding = await wallet.accounts.attachSigner({ accountId: created.account.id, signer: created.signer });
+      bindings.push(binding);
+      if (binding.state !== 'ready') throw new Error(`${name} cannot sign yet`);
+      return created.account;
+    };
+    const alice = await open(ALICE_PHRASE, 'Alice');
+    const bob = await open(BOB_PHRASE, 'Bob');
+
+    // More code goes here.
+  } finally {
+    try { for (const b of bindings) await b.dispose(); }
+    finally {
+      try { await wallet.close(); }
+      finally { for (const s of signers) await s.dispose(); }
+    }
+  }
+```
+
+From here on, a listing number means one of this chapter's listings. The `open` helper creates an account, attaches its signer and remembers both so the `finally` block can clean them up in reverse order. Alice is a customer with her own wallet. Bob's account is the exchange's hot wallet: deposits land in it and withdrawals leave from it.
+
+## A deposit address for each user
+
+Every user of the exchange gets an address of their own. Replace the "More code goes here" comment with Listing 3.
+
+```ts title="Listing 3"
+    const request = { format: 'unified', transparent: 'omit', sapling: 'omit', ironwood: 'require' } as const;
+    const owners = new Map<string, string>(); // deposit address -> user ID
+    const depositAddress = async (userId: string) => {
+      const { address } = await wallet.addresses.next({ accountId: bob.id, request });
+      owners.set(address, userId); // save the owner before showing the address
+      return address;
+    };
+    const aliceDeposit = await depositAddress('alice');
+```
+
+This is the shop's idea again. The address is how the exchange knows who a deposit belongs to, so we save its owner before the user ever sees it. A real exchange would also store which wallet and account issued it.
+
+Why not one shared address and ask users to put their user ID in the memo? Because many sending wallets never set a memo, and transparent payments can't carry one at all. With an address per user, the deposit identifies itself.
+
+The address is Ironwood-only, so deposits are private. Some senders, such as other exchanges, can only pay transparent addresses. Handing those out only on request is covered in "Going further" at the end of this chapter.
+
+## Alice deposits
+
+Alice needs some money first. Add Listing 4 after Listing 3.
+
+```ts title="Listing 4"
+    const aliceAddress = await wallet.addresses.next({ accountId: alice.id, request });
+    await ths.fundAddress(aliceAddress.address, parseZec('3'));
+    await ths.produceBlock(4);
+    await sync();
+
+    const deposit = await wallet.propose({
+      accountId: alice.id, to: aliceDeposit, amount: parseZec('1'), idempotencyKey: 'alice-deposit-1',
+    });
+    await wallet.send({ proposal: deposit });
+    await ths.produceBlock(10);
+    await sync();
+```
+
+The first half is the first-payment program's funding step: the faucet pays Alice 3 ZEC, and four blocks later she can spend it. Then she sends 1 ZEC to her deposit address, and we mine ten blocks so the deposit gets ten confirmations.
+
+## Reading deposits
+
+Bob's exchange now needs to find the deposit. Add Listing 5 below the imports, above `await withTestTHS`.
+
+```ts title="Listing 5"
+interface Deposit { key: string; address: string | null; value: bigint; minedHeight: number | null }
+
+async function readDeposits(wallet: WalletClient, accountId: AccountId) {
+  const deposits: Deposit[] = [];
+  let scannedHeight = 0;
+  let cursor: string | undefined;
+  do {
+    const page = await wallet.getHistory({ accountId, limit: 200, ...(cursor ? { cursor } : {}) });
+    if (page.scan.scanComplete !== true || page.scan.fullyScannedHeight === null) return null;
+    scannedHeight = page.scan.fullyScannedHeight;
+    for (const entry of page.items) {
+      if (entry.totalReceived === 0n) continue;
+      const tx = await wallet.getTransaction({ txid: entry.txid });
+      if (tx === null) return null;
+      for (const out of tx.outputs) {
+        if (!out.receivingAccountIds.includes(accountId)) continue;
+        if (out.isChange === true || out.sendingAccountIds.includes(accountId)) continue; // our change
+        if (out.value === null) return null;
+        deposits.push({ key: `${out.txid}:${out.pool}:${out.outputIndex}`, address: out.address,
+          value: out.value, minedHeight: entry.minedHeight });
+      }
+    }
+    cursor = page.nextCursor ?? undefined;
+  } while (cursor);
+  return { deposits, scannedHeight };
+}
+```
+
+If you read [Accept payments](/docs/build/accept-payments), this is `readReceipts` with two changes. It keeps outputs from every pool, so a transparent deposit counts too. And it keeps the address as recorded by the wallet, because that's what we look up in `owners`. Everything else is the same, including the habit of returning `null` rather than a list with holes in it.
+
+## Crediting once
+
+Now the part that matters most. Add Listing 6 after Listing 4.
+
+```ts title="Listing 6"
+    const DEPTH = 10;
+    const credited = new Set<string>(); // deposit keys already credited
+    const balances = new Map<string, bigint>();
+    const read = await readDeposits(wallet, bob.id);
+    if (read === null) throw new Error('Incomplete scan; try again after the next sync');
+    for (const d of read.deposits) {
+      const owner = d.address === null ? undefined : owners.get(d.address);
+      if (owner === undefined) { console.log('needs a person', d.key); continue; }
+      if (credited.has(d.key) || d.minedHeight === null) continue;
+      if (read.scannedHeight - d.minedHeight + 1 < DEPTH) continue;
+      credited.add(d.key);
+      balances.set(owner, (balances.get(owner) ?? 0n) + d.value);
+    }
+    console.log('alice can withdraw', formatZec(balances.get('alice') ?? 0n));
+```
+
+It helps to separate three facts that are easy to blur. The wallet has seen the deposit mined at some height. The deposit meets our confirmation policy, which here means ten blocks deep. And our ledger has credited it. The first comes from the chain, the second is a risk decision you make, and the third is a fact in your own records.
+
+Listing 6 keeps them apart. A deposit with no known owner goes to a person. A deposit that isn't deep enough waits. Only then do we credit it, and we remember its key so that running this loop again, as a real exchange does after every sync, never credits the same output twice. Two outputs in one transaction are two keys and two credits.
+
+It prints:
+
+```text
+alice can withdraw 1
+```
+
+## Paying a withdrawal
+
+Alice asks to withdraw 0.5 ZEC to her own address. Add Listing 7 after Listing 6.
+
+```ts title="Listing 7"
+    const debited = new Set<string>(); // withdrawal IDs already debited
+    const withdraw = async (userId: string, withdrawalId: string, to: string, amount: bigint) => {
+      const proposal = await wallet.propose({
+        accountId: bob.id, to, amount, maxFee: parseZec('0.001'),
+        idempotencyKey: `withdrawal-${withdrawalId}-attempt-1`,
+      });
+      const paid = proposal.steps.flatMap(step => step.outputs.filter(o => o.kind === 'payment'));
+      const cost = amount + proposal.totalFee; // the user pays the network fee
+      const balance = balances.get(userId) ?? 0n;
+      const ok = paid.length === 1 && paid[0]?.address === to && paid[0].amount === amount;
+      if (!ok || (!debited.has(withdrawalId) && cost > balance)) {
+        await wallet.operations.abandon({ operationId: proposal.operationId });
+        throw new Error('proposal does not match the request, or the balance is too low');
+      }
+      if (!debited.has(withdrawalId)) { // debit once per withdrawal, before paying
+        debited.add(withdrawalId);
+        balances.set(userId, balance - cost);
+      }
+      return wallet.send({ proposal });
+    };
+    const pending = await withdraw('alice', 'w-1', aliceAddress.address, parseZec('0.5'));
+```
+
+First we plan the payment. Nothing moves yet, but the plan tells us the fee. `maxFee` makes `propose` refuse any plan that would cost more than 0.001 ZEC, and then we check the plan: exactly one payment, to the address Alice asked for, for the amount she asked for.
+
+Who pays the fee? Someone has to. Bob's hot wallet holds only what its users deposited, so if the exchange paid fees out of it, it would soon owe its users more than it holds. Our exchange charges the fee to the user, and tells them so before they withdraw. So we debit the amount plus the fee. Another exchange might pay fees from a reserve of its own money instead; what matters is that the choice is explicit.
+
+We debit Alice's balance before paying, never after. If the program died between paying and debiting, Alice would keep the balance and have the money too. Dying after the debit and before paying is the safer mistake: the exchange owes Alice until someone looks. The `debited` set makes the debit happen once per withdrawal ID, however many times `withdraw` runs for it. A real exchange records that in the same database transaction as the debit.
+
+The idempotency key names this attempt at this withdrawal. If the same wallet is asked to propose it again with the same key, zcash.js finds the payment it already started instead of planning a second one. That only works while the wallet's database survives, though. Ours lives in memory and disappears when the program exits, so a real exchange keeps its wallet on disk and reopens that same wallet after a crash. The `attempt-1` suffix is there because a withdrawal can need a second attempt, and deciding when that's safe is a large part of the next chapter.
+
+In production, also check the destination before accepting the request. Ask your own node's `z_validateaddress` whether the address is valid, as shown in "Going further", and accept it only if your wallet can then propose a payment to it.
+
+## Waiting for it
+
+Finally, let's watch the withdrawal confirm. Add Listing 8 after Listing 7.
+
+```ts title="Listing 8"
+    await ths.produceBlock(10);
+    await sync();
+    await pending.wait({ confirmations: DEPTH, timeoutMs: 60_000 });
+    for (const account of [alice, bob]) {
+      const { amounts } = await wallet.getBalance({ accountId: account.id });
+      console.log(account.name, 'total', formatZec(amounts?.total ?? 0n));
+    }
+    console.log('alice can withdraw', formatZec(balances.get('alice') ?? 0n));
+```
+
+Run it with `node exchange.mts`. After the deposit line from Listing 6, it prints:
+
+```text
+Alice total 2.4999
+Bob total 0.4999
+alice can withdraw 0.4999
+```
+
+Let's check that the books balance. Alice's wallet started with 3 ZEC, sent 1 to the exchange with a 0.0001 ZEC fee, and got 0.5 back: 2.4999. Bob's hot wallet received the 1 ZEC deposit, sent 0.5 to Alice and paid a 0.0001 ZEC fee, leaving 0.4999. And the ledger says the exchange owes Alice 1 − 0.5 − 0.0001 = 0.4999 ZEC. What the exchange holds and what it owes match to the last zatoshi.
+
+That wouldn't be true if we'd debited only the 0.5. The ledger would then promise Alice 0.5 ZEC while the wallet held 0.4999, and the exchange would be short before anyone did anything wrong. Notice too that Alice can't withdraw the whole 0.4999 as a payment, because the next withdrawal has a fee of its own, which comes out of the same balance.
+
+## What this exchange doesn't handle yet
+
+Our exchange works when nothing goes wrong, and it already gets the important orders right: owner before address, depth before credit, debit before payment, one key per attempt. But its ledger is in memory, and it assumes the chain only grows. A reorganization could remove a deposit we've already credited, and our ledger would never take the credit back. A crash in the middle of a withdrawal leaves us with a payment whose fate we don't know, and nothing here helps us decide whether trying again is safe.
+
+Both are ways to lose money, and both are the subject of [When deposits and withdrawals go wrong](/docs/build/exchange-failures).
+
+## Moving off zcashd
+
+Zakura has no wallet RPCs. If your systems call `zcashd` wallet methods today, there's a bridge. `zcashd` did not implement NU6.3 and can't follow the chain on its own, so Zakura's zcashd-compat mode lets Zakura face the network and enforce consensus while a patched `zcashd` runs beside it as a P2P sidecar. Your systems keep calling the same wallet RPCs and ZMQ notifications.
+
+The sidecar's wallet handles transparent and Sapling funds only, and never Ironwood. From NU6.3 on it rejects any Orchard operation with error `-8`, and its mining RPCs are removed. Use it to keep running while you move your wallet flows to a current wallet such as zcash.js, not as a destination. Setup and limits are in [Migrating from zcashd](/docs/reference/migrating-from-zcashd).
+
+<Accordions>
+<Accordion title="The whole program">
+
+```ts title="exchange.mts"
+import {
+  blockHash, createWalletClient, defineNetwork, encodeNetworkParameters, formatZec, parseZec,
+} from '@zcashlabs/zcash.js';
+import type { AccountId, MemorySigner, SignerBinding, WalletClient } from '@zcashlabs/zcash.js';
+import { withTestTHS } from '@zcashlabs/zcash.js/testing';
+
+interface Deposit { key: string; address: string | null; value: bigint; minedHeight: number | null }
+
+async function readDeposits(wallet: WalletClient, accountId: AccountId) {
+  const deposits: Deposit[] = [];
+  let scannedHeight = 0;
+  let cursor: string | undefined;
+  do {
+    const page = await wallet.getHistory({ accountId, limit: 200, ...(cursor ? { cursor } : {}) });
+    if (page.scan.scanComplete !== true || page.scan.fullyScannedHeight === null) return null;
+    scannedHeight = page.scan.fullyScannedHeight;
+    for (const entry of page.items) {
+      if (entry.totalReceived === 0n) continue;
+      const tx = await wallet.getTransaction({ txid: entry.txid });
+      if (tx === null) return null;
+      for (const out of tx.outputs) {
+        if (!out.receivingAccountIds.includes(accountId)) continue;
+        if (out.isChange === true || out.sendingAccountIds.includes(accountId)) continue; // our change
+        if (out.value === null) return null;
+        deposits.push({ key: `${out.txid}:${out.pool}:${out.outputIndex}`, address: out.address,
+          value: out.value, minedHeight: entry.minedHeight });
+      }
+    }
+    cursor = page.nextCursor ?? undefined;
+  } while (cursor);
+  return { deposits, scannedHeight };
+}
+
+await withTestTHS(async ths => {
+  const config = ths.config();
+  const network = await defineNetwork({
+    identity: config.instance,
+    genesisHash: blockHash(config.genesisHash),
+    ...encodeNetworkParameters({
+      encoding: 'regtest',
+      Overwinter: 1, Sapling: 1, Blossom: 1, Heartwood: 1, Canopy: 1,
+      Nu5: 1, Nu6: 1, Nu6_1: 1, Nu6_2: 1, Nu6_3: 1, Nu7: 1,
+    }),
+  });
+
+  const wallet = await createWalletClient(config.lightwalletd, {
+    network, storage: { kind: 'memory' }, transportOptions: { timeoutMs: 15_000 },
+  });
+  const sync = async () => {
+    const status = await wallet.sync();
+    if (!status.targetReached) throw new Error('Sync stopped before the tip');
+  };
+
+  // Public BIP39 test phrases. Never use them outside a test chain.
+  const ALICE_PHRASE = 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about';
+  const BOB_PHRASE = 'legal winner thank year wave sausage worth useful legal winner thank yellow';
+  const bytes = (phrase: string) => new TextEncoder().encode(phrase);
+
+  const signers: MemorySigner[] = [];
+  const bindings: SignerBinding[] = [];
+  try {
+    await sync();
+    const open = async (phrase: string, name: string) => {
+      const created = await wallet.accounts.create({ mnemonic: bytes(phrase), name });
+      signers.push(created.signer);
+      const binding = await wallet.accounts.attachSigner({ accountId: created.account.id, signer: created.signer });
+      bindings.push(binding);
+      if (binding.state !== 'ready') throw new Error(`${name} cannot sign yet`);
+      return created.account;
+    };
+    const alice = await open(ALICE_PHRASE, 'Alice');
+    const bob = await open(BOB_PHRASE, 'Bob');
+
+    const request = { format: 'unified', transparent: 'omit', sapling: 'omit', ironwood: 'require' } as const;
+    const owners = new Map<string, string>(); // deposit address -> user ID
+    const depositAddress = async (userId: string) => {
+      const { address } = await wallet.addresses.next({ accountId: bob.id, request });
+      owners.set(address, userId); // save the owner before showing the address
+      return address;
+    };
+    const aliceDeposit = await depositAddress('alice');
+
+    const aliceAddress = await wallet.addresses.next({ accountId: alice.id, request });
+    await ths.fundAddress(aliceAddress.address, parseZec('3'));
+    await ths.produceBlock(4);
+    await sync();
+
+    const deposit = await wallet.propose({
+      accountId: alice.id, to: aliceDeposit, amount: parseZec('1'), idempotencyKey: 'alice-deposit-1',
+    });
+    await wallet.send({ proposal: deposit });
+    await ths.produceBlock(10);
+    await sync();
+
+    const DEPTH = 10;
+    const credited = new Set<string>(); // deposit keys already credited
+    const balances = new Map<string, bigint>();
+    const read = await readDeposits(wallet, bob.id);
+    if (read === null) throw new Error('Incomplete scan; try again after the next sync');
+    for (const d of read.deposits) {
+      const owner = d.address === null ? undefined : owners.get(d.address);
+      if (owner === undefined) { console.log('needs a person', d.key); continue; }
+      if (credited.has(d.key) || d.minedHeight === null) continue;
+      if (read.scannedHeight - d.minedHeight + 1 < DEPTH) continue;
+      credited.add(d.key);
+      balances.set(owner, (balances.get(owner) ?? 0n) + d.value);
+    }
+    console.log('alice can withdraw', formatZec(balances.get('alice') ?? 0n));
+
+    const debited = new Set<string>(); // withdrawal IDs already debited
+    const withdraw = async (userId: string, withdrawalId: string, to: string, amount: bigint) => {
+      const proposal = await wallet.propose({
+        accountId: bob.id, to, amount, maxFee: parseZec('0.001'),
+        idempotencyKey: `withdrawal-${withdrawalId}-attempt-1`,
+      });
+      const paid = proposal.steps.flatMap(step => step.outputs.filter(o => o.kind === 'payment'));
+      const cost = amount + proposal.totalFee; // the user pays the network fee
+      const balance = balances.get(userId) ?? 0n;
+      const ok = paid.length === 1 && paid[0]?.address === to && paid[0].amount === amount;
+      if (!ok || (!debited.has(withdrawalId) && cost > balance)) {
+        await wallet.operations.abandon({ operationId: proposal.operationId });
+        throw new Error('proposal does not match the request, or the balance is too low');
+      }
+      if (!debited.has(withdrawalId)) { // debit once per withdrawal, before paying
+        debited.add(withdrawalId);
+        balances.set(userId, balance - cost);
+      }
+      return wallet.send({ proposal });
+    };
+    const pending = await withdraw('alice', 'w-1', aliceAddress.address, parseZec('0.5'));
+
+    await ths.produceBlock(10);
+    await sync();
+    await pending.wait({ confirmations: DEPTH, timeoutMs: 60_000 });
+    for (const account of [alice, bob]) {
+      const { amounts } = await wallet.getBalance({ accountId: account.id });
+      console.log(account.name, 'total', formatZec(amounts?.total ?? 0n));
+    }
+    console.log('alice can withdraw', formatZec(balances.get('alice') ?? 0n));
+  } finally {
+    try { for (const b of bindings) await b.dispose(); }
+    finally {
+      try { await wallet.close(); }
+      finally { for (const s of signers) await s.dispose(); }
+    }
+  }
+});
+```
+
+</Accordion>
+<Accordion title="Going further: transparent deposits, and sweeping them">
+
+Some senders can only pay transparent addresses, and deposits to those are public. So hand out a transparent address only when a user asks for one, through a separate function, so that a failure there never costs a shielded address.
+
+```ts title="transparent.ts"
+import { createWalletClient, isZcashError, parseZec } from '@zcashlabs/zcash.js';
+import type { AccountId, WalletClient, WalletStorage } from '@zcashlabs/zcash.js';
+
+/** Only when a user asks. Can fail with DISCOVERY_RANGE_UNSAFE (gap limit). */
+export async function transparentDepositAddress(
+  wallet: WalletClient, accountId: AccountId, assign: (address: string) => Promise<void>,
+) {
+  const issued = await wallet.addresses.next({ accountId, request: { format: 'transparent' } });
+  await assign(issued.address);
+  return issued.address;
+}
+
+export function openHotWallet(endpoint: string, storage: WalletStorage) {
+  return createWalletClient(endpoint, {
+    network: 'mainnet', storage,
+    transactionPolicy: {
+      spendPools: ['transparent', 'ironwood'], transparent: 'allow-owned', changePool: 'ironwood',
+      feeRule: 'zip317-standard',
+      confirmations: { trusted: 10, untrusted: 10, allowZeroConfirmationShielding: false },
+      expiry: { kind: 'offset', blocks: 120 }, lockExpiryBlocks: 20,
+      shieldingThreshold: parseZec('0.001'),
+      freshness: { mode: 'require-synced', maxLagBlocks: 0 },
+    },
+  });
+}
+
+export async function sweepTransparentDeposits(wallet: WalletClient, accountId: AccountId, batchId: string) {
+  try {
+    const pending = await wallet.shield({ accountId, toPool: 'ironwood', idempotencyKey: `sweep-${batchId}` });
+    return pending.snapshot();
+  } catch (error) {
+    if (isZcashError(error) && error.code === 'NOTHING_TO_SHIELD') return null;
+    throw error;
+  }
+}
+```
+
+zcash.js only hands out transparent addresses from the 10 indices after the last one that received funds, so that restoring from the seed finds them all. Past that, `next` fails with `DISCOVERY_RANGE_UNSAFE` until one of them is paid. See [accounts and addresses](/docs/tools/zcashjs/open-wallet).
+
+Transparent deposits stay public until you move them. `openHotWallet` uses a policy that may spend owned transparent funds, and `sweepTransparentDeposits` shields them into Ironwood; see [send and shield](/docs/tools/zcashjs/send-and-shield). `NOTHING_TO_SHIELD` is a normal outcome, not an error. With this policy ordinary payments may also spend transparent funds, so sweep promptly.
+
+The 10 confirmations and the 120-block expiry are example choices. 120 blocks is the default that [ZIP 218](https://zips.z.cash/zip-0218) recommends from NU7 on; zcash.js's own default is 80. Proposal locks expire after `lockExpiryBlocks`, 20 here, which is a separate timer from transaction expiry.
+
+</Accordion>
+<Accordion title="Going further: receiving at a TEX address">
+
+Some exchanges must be able to send a deposit back to where it came from. A TEX address, defined in [ZIP 320](https://zips.z.cash/zip-0320), is one of your transparent P2PKH addresses re-encoded in Bech32m with the prefix `tex` on Mainnet or `textest` on Testnet. It asks the sender to pay from transparent inputs only. See [TEX addresses](/docs/learn/keys-and-addresses#tex-addresses).
+
+On chain, though, the output is an ordinary P2PKH output, and consensus doesn't enforce the transparent-only rule. A sender that ignores ZIP 320 can still fund it from shielded inputs, and even a conforming payment can spend from several source addresses. So before refunding to a source address, read the deposit transaction's actual inputs over RPC and check that they are transparent. Decide in advance what to do with a deposit that doesn't conform; holding it for review is one safe choice.
+
+</Accordion>
+<Accordion title="Going further: checking a withdrawal address on your node">
+
+Zakura's `z_validateaddress` accepts P2PKH, P2SH, TEX, Sapling and unified addresses. With cookie authentication on, which is the default, the `.cookie` file in `rpc.cookie_dir` holds `__cookie__:<password>`, and that works directly as HTTP basic credentials:
+
+```bash
+curl -s -u "$(cat "$COOKIE_DIR/.cookie")" -H 'content-type: application/json' \
+  --data '{"jsonrpc":"2.0","id":1,"method":"z_validateaddress","params":["<address>"]}' \
+  http://127.0.0.1:8232 | jq -e '.result.isvalid == true'
+```
+
+Accept the address only if this exits 0, and then only if your wallet can propose a payment to it under its policy.
+
+</Accordion>
+<Accordion title="Going further: fees and batching">
+
+Pay the [ZIP 317](/docs/learn/transactions#fees) conventional fee: 5,000 zatoshis per logical action, with a minimum of 10,000. zcash.js computes it with the `zip317-standard` fee rule. Zakura's own mempool policy uses a lower marginal fee of 400 zatoshis, so the conventional fee is accepted there.
+
+To pay several withdrawals in one transaction, pass `payments: [{ to, amount }, …]` to `propose` instead of `to` and `amount`. Batching saves fees only while the number of logical actions stays low, because each shielded output adds an Action.
+
+</Accordion>
+</Accordions>
+
+<Callout title="What we've checked">
+  The programs on this page typecheck against zcash.js 1.0.0-rc.1. They haven't been run end to end here, because that needs Thus Spoke Zakura's native runtime. The printed balances follow from the amounts and the fee rule.
+</Callout>
+
+## Summary
+
+An exchange is a shop that also pays out. It gives each user their own Ironwood deposit address and saves the owner first. It keeps three facts apart, seen, deep enough and credited, and credits each output once by its key. It debits before it pays, charges the fee explicitly so that what it holds always covers what it owes, checks the plan before signing it, and names every withdrawal attempt with its own idempotency key.
+
+Next, we'll make the ledger survive reorganizations and make withdrawals recoverable after a crash: [When deposits and withdrawals go wrong](/docs/build/exchange-failures).
+
+<Accordions>
+<Accordion title="Sources">
+- Persistent Node storage and `flock`: zcash.js `docs/api/platforms.md`.
+- Transparent gap limit and `DISCOVERY_RANGE_UNSAFE`: zcash.js `docs/api/receive-addresses.md`.
+- `maxFee` and idempotency keys: zcash.js `docs/api/proposals.md`.
+- zcash.js expiry default of 80 blocks: zcash.js `docs/api/send-shield.md`; 120 from NU7: [ZIP 218](https://zips.z.cash/zip-0218).
+- TEX addresses: [ZIP 320](https://zips.z.cash/zip-0320).
+- `z_validateaddress` and cookie authentication: Zakura `crates/zakura-rpc/src/methods/types/z_validate_address.rs`, `crates/zakura-rpc/src/server/cookie.rs`.
+- Zakura's 400-zatoshi marginal fee: Zakura `crates/zakura-chain/src/transaction/unmined/zip317.rs`.
+- zcashd-compat mode and error `-8`: Zakura `docs/zcashd-compat.md`.
+</Accordion>
+</Accordions>

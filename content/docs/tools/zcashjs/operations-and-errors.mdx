@@ -1,0 +1,385 @@
+---
+title: When things go wrong
+description: Payments are recorded operations. Read a payment's record after a crash, read zcash.js errors, and continue the same payment instead of paying twice.
+---
+
+Imagine Alice's app crashes a moment after `send` handed her payment to the network. When it starts again, did the transaction get out? Should the app send it again? With a plain RPC client you can't tell, and guessing wrong in one direction means Bob gets paid twice.
+
+zcash.js avoids the guess by keeping a record. Every payment is an *operation* in the wallet's database, holding its state, the exact signed bytes once they exist, and every attempt to submit them. After a restart, the app reopens the same storage, reads the operation, and continues that payment. This chapter shows how. It's the most careful chapter in the book, because this is where mistakes cost money.
+
+All of it depends on durable storage. A wallet opened with `memory` storage loses its operations when it closes, and with them any chance of picking up where it left off.
+
+## Reading the record
+
+Say Alice approved a payment before the crash, and the app had saved its operation ID, `proposal.operationId`, right after `propose` returned it. Reopen the same wallet and read that operation before doing anything else. Listing 1 prints what it says.
+
+```ts title="Listing 1: inspect.ts"
+import type { WalletClient } from '@zcashlabs/zcash.js';
+
+export async function inspectPayment(wallet: WalletClient, operationId: string) {
+  const state = await wallet.operations.get({ operationId });
+  if (state === null) throw new Error(`No operation ${operationId} in this wallet`);
+  console.log('phase', state.phase, 'missing', state.missing.join(', ') || 'nothing');
+  for (const step of state.steps) {
+    const attempts = step.attempts.map(a => a.outcome).join(', ') || 'none';
+    console.log(`step ${step.index}: txid ${step.txid ?? 'none'}, seen ${step.observation?.state ?? 'no'}, attempts ${attempts}`);
+  }
+  return state;
+}
+```
+
+The `phase` is a summary: one of `proposed`, `awaitingAuthorization`, `building`, `ready`, `observing`, `needsAttention`, `complete` or `abandoned`, and `missing` lists what the payment still needs. The steps are what we'll decide from. A payment can have several transactions, called steps, and for each one the record says whether it has a `txid`, meaning a finished, signed transaction, whether a server has seen it, and every attempt to submit it. Each attempt ended `started`, `acknowledged`, `rejected` or `unknown`.
+
+## Which kind of payment is it?
+
+How far the payment got decides what we do, and the clearest sign is how many steps have a `txid`. There are three cases.
+
+If no step has a `txid`, the payment was proposed but never finalized. With a phrase-based signer like Alice's, we continue it as an unfinished payment, which is the next section. If an external signer already returned an authorized transaction, finish that with `prove` and `finalize` instead, as in [Signing somewhere else](/docs/tools/zcashjs/signing-and-pczt#a-signer-you-carry-bytes-to).
+
+If some steps have a `txid` and others don't, stop. Don't sign or send anything. rc.1's own `send` refuses this state with `RECOVERY_REQUIRED` and `recovery: 'reopen'`: reopen the wallet and inspect the same operation.
+
+If every step has a `txid`, the payment is signed. All that's left is to observe it, or to resubmit the exact same bytes, which is the section after next.
+
+## Continuing an unfinished payment
+
+To continue a payment that was never signed, the app needs to know what Alice asked for and whether she approved it. That means writing it down as it happens. Listing 2 is the record.
+
+```ts title="Listing 2"
+/** What the app persists for one payment, written as each step happens. */
+export interface StoredPayment {
+  readonly intent: SendIntent & { readonly idempotencyKey: string }; // complete original intent
+  readonly operationId: string;     // proposal.operationId, saved right after propose()
+  readonly approved: boolean;       // saved only after the user approved that proposal
+}
+```
+
+The intent must be complete: the memo, `maxFee` and any `payments` list too, or replaying it would describe a different payment. And it must carry its `idempotencyKey`, because without one rc.1 skips the lookup we're about to rely on.
+
+Listing 3 checks the record against the wallet and gets the proposal back.
+
+```ts title="Listing 3"
+  const state = await wallet.operations.get({ operationId: stored.operationId });
+  if (state === null || state.phase === 'abandoned') throw new Error('No live operation to continue');
+  if (state.steps.some(step => step.txid !== null)) throw new Error('Already finalized: check how far it got');
+
+  const proposal = await wallet.propose(stored.intent);
+  if (proposal.operationId !== stored.operationId) {
+    // Either the lookup missed and this is a new, unreviewed proposal, or the stored
+    // record pairs this key with a different operation. Do not send it, and do not
+    // abandon it automatically: it may be another live payment. Show both to a person.
+    throw new Error(`Key maps to operation ${proposal.operationId}, not ${stored.operationId}`);
+  }
+  if (!stored.approved && !await approve(proposal)) return null; // ask again: approval did not survive
+```
+
+Proposing the same intent with the same key asks rc.1 to look up the proposal it kept. But if that lookup misses, `propose` quietly makes a brand-new proposal instead. So we compare the returned `operationId` with the one we saved, and stop if they differ. Don't abandon the returned operation automatically either, because the mismatch might mean the record paired this key with a different live payment. Read both with `operations.get` and let a person decide. Only abandon the returned one once you know it's an unreviewed proposal nobody else is using.
+
+The last line is about approval. If the app crashed before it recorded Alice's yes, it doesn't have one, so it asks her again.
+
+Listing 4 then signs and sends, exactly as in the last chapter.
+
+```ts title="Listing 4"
+  const accountId = stored.intent.accountId;
+  const signer = await wallet.accounts.restoreSigner({ accountId, mnemonic });
+  try {
+    const binding = await wallet.accounts.attachSigner({ accountId, signer });
+    try {
+      if (binding.state !== 'ready') throw new Error('Signer is not ready');
+      return await wallet.send({ proposal }); // signs, then dispatches
+    } finally {
+      await binding.dispose();
+    }
+  } finally {
+    await signer.dispose();
+  }
+```
+
+## Continuing a signed payment
+
+Now the other case: every step has a `txid`, and the exact bytes are in the journal. This happens, for example, after `send` failed with `SYNC_REQUIRED` because the tip kept moving, or after a submission whose outcome was unknown. Listing 5 checks that we're really in this case and catches the wallet up, so the record's observations are current.
+
+```ts title="Listing 5"
+  const pending = await wallet.operations.resume({ operationId });
+  const before = await pending.snapshot();
+  const finalized = before.steps.filter(step => step.txid !== null).length;
+  if (finalized === 0 || finalized !== before.steps.length) {
+    throw new Error('Not fully finalized: check how far it got');
+  }
+  const synced = await wallet.sync();
+  if (!synced.targetReached) throw new Error('Sync stopped before reaching its target');
+```
+
+The tool for sending the bytes again is `pending.broadcast()`, and before we decide anything we need to know exactly what it does. It doesn't send only the steps we're worried about. It goes through every step of the operation, parents first, and submits each one that isn't already mined with confirmations. A step sitting in the mempool gets submitted again too.
+
+That's why the decision has to look at every step `broadcast()` will touch. Picture a two-step payment. The parent was acknowledged and is in the mempool; its child was finalized but never sent. If we only looked at the step nobody has seen, the child, we'd find no earlier attempts and send without asking. But `broadcast()` would also resubmit the parent, which already went out once. So the rules apply to every step that isn't mined:
+
+- If any of them has expired, never resubmit. Reconcile the operation first.
+- If any submission was rejected before, stop and inspect it. Don't resend blindly.
+- If any of them was already submitted, whether the attempt started, was acknowledged or ended unknown, ask a person before sending again.
+- Only if none of them has any attempt at all is sending simply the first dispatch, which Alice already approved.
+
+And if every step is already in a mempool or a block, there's nothing to send; we just keep watching. Listing 6 turns those rules into a small function.
+
+```ts title="Listing 6"
+/** For a fully finalized operation, after a sync: observe it, send it, or ask a person first. */
+export function nextMove(state: PaymentState): 'observe' | 'send' | 'ask' {
+  const seen = (s: string | undefined) => s === 'mempool' || s === 'mined';
+  if (state.steps.every(step => seen(step.observation?.state))) return 'observe';
+  // broadcast() resubmits every step that is not mined with confirmations, seen or not.
+  const submittable = state.steps.filter(step =>
+    !(step.observation?.state === 'mined' && (step.inclusion?.confirmations ?? 0) > 0));
+  if (submittable.some(step => step.expiry.reached === true)) {
+    throw new Error('A step expired: reconcile this operation before any replacement');
+  }
+  if (submittable.some(step => step.attempts.some(a => a.outcome === 'rejected'))) {
+    throw new Error('A submission was rejected: inspect it before any retry');
+  }
+  return submittable.some(step => step.attempts.length > 0) ? 'ask' : 'send';
+}
+```
+
+Because `nextMove` only reads a `PaymentState`, we can try it on hand-made records without a chain. We fed it seven, including the two-step case above, and it printed:
+
+```text
+parent in mempool (acknowledged), child unsent ask
+parent mined, 3 confs; child unsent            send
+one step, never dispatched                     send
+one step, outcome unknown, not seen            ask
+every step in mempool or mined                 observe
+child rejected before                          stop: A submission was rejected: inspect it before any retry
+child expired                                  stop: A step expired: reconcile this operation before any replacement
+```
+
+Compare the first two lines. Once the parent is mined and confirmed, `broadcast()` skips it, and sending the child is a first dispatch. While the parent is only in the mempool, a person decides.
+
+Listing 7 finishes the job.
+
+```ts title="Listing 7"
+  const state = await pending.snapshot();
+  const move = nextMove(state);
+  if (move === 'send' || (move === 'ask' && await confirmRetry(state))) {
+    await pending.broadcast(); // same bytes, every step not yet mined
+  }
+  return pending; // wait on this handle, as in Paying Bob
+```
+
+`confirmRetry` is where a person looks at every step and says yes. Resubmitting the same bytes can't pay Bob twice: the transaction ID depends on those bytes, so the network sees the same transaction again, not a new one.
+
+<Callout type="error" title="Unknown is not failed">
+  A server can accept a transaction and lose its reply. That outcome is `unknown`, which is neither success nor rejection, and the transaction may already be in the mempool. Keep watching the recorded transaction, or resubmit its retained bytes after inspecting its state. Never build a fresh spend to replace it: that can pay twice.
+</Callout>
+
+## Reading an error
+
+So far we started from a saved operation ID. Often you meet one in an error instead. Every failure from zcash.js is a `ZcashError`, and Listing 8 pulls out its useful fields.
+
+```ts title="Listing 8: attempt.ts"
+import { isZcashError } from '@zcashlabs/zcash.js';
+
+export async function attempt<T>(work: () => Promise<T>) {
+  try {
+    return { ok: true as const, value: await work() };
+  } catch (error) {
+    if (!isZcashError(error)) throw error;
+    return {
+      ok: false as const,
+      code: error.code,
+      stage: error.stage,
+      retryable: error.retryable,
+      recovery: error.recovery,
+      operationId: error.operationId,
+      paymentState: error.paymentState,
+    };
+  }
+}
+```
+
+`code` says what failed, from a fixed list, and `stage` says where, such as `sync`, `proposal` or `submission`. `retryable` means the same call might work if you repeat it. It isn't permission to repeat a whole payment. `recovery` names the next step the SDK expects, such as `sync`, `reattach-signer` or `resume-operation`. Branch on these fields, never on the message. Messages are fixed SDK text that never include your URLs, credentials or secrets, but their wording can change. [API reference](/docs/tools/zcashjs/api-reference#errors) lists every code and recovery value.
+
+<ZjsRecoveryMap />
+
+When an error carries an `operationId`, a recorded payment is involved: never create a new payment. But the ID only tells you which payment, not what to do next. rc.1 attaches an `operationId` even to `SIGNER_REQUIRED`, where the right move is to attach a signer, not to touch the payment. So follow `recovery`, and when it points at the payment, read the record with Listing 1 and let its steps pick the branch, as this chapter did.
+
+<Accordions>
+<Accordion title="The whole recovery module" id="continue-a-recorded-payment">
+
+```ts title="recover.ts"
+import type {
+  PaymentState, PendingPayment, Proposal, SendIntent, WalletClient,
+} from '@zcashlabs/zcash.js';
+
+/** What the app persists for one payment, written as each step happens. */
+export interface StoredPayment {
+  readonly intent: SendIntent & { readonly idempotencyKey: string }; // complete original intent
+  readonly operationId: string;     // proposal.operationId, saved right after propose()
+  readonly approved: boolean;       // saved only after the user approved that proposal
+}
+
+export async function inspectPayment(wallet: WalletClient, operationId: string) {
+  const state = await wallet.operations.get({ operationId });
+  if (state === null) throw new Error(`No operation ${operationId} in this wallet`);
+  console.log('phase', state.phase, 'missing', state.missing.join(', ') || 'nothing');
+  for (const step of state.steps) {
+    const attempts = step.attempts.map(a => a.outcome).join(', ') || 'none';
+    console.log(`step ${step.index}: txid ${step.txid ?? 'none'}, seen ${step.observation?.state ?? 'no'}, attempts ${attempts}`);
+  }
+  return state;
+}
+
+export async function continueUnsigned(
+  wallet: WalletClient,
+  stored: StoredPayment,
+  mnemonic: Uint8Array,
+  approve: (proposal: Proposal) => Promise<boolean>,
+) {
+  const state = await wallet.operations.get({ operationId: stored.operationId });
+  if (state === null || state.phase === 'abandoned') throw new Error('No live operation to continue');
+  if (state.steps.some(step => step.txid !== null)) throw new Error('Already finalized: check how far it got');
+
+  const proposal = await wallet.propose(stored.intent);
+  if (proposal.operationId !== stored.operationId) {
+    // Either the lookup missed and this is a new, unreviewed proposal, or the stored
+    // record pairs this key with a different operation. Do not send it, and do not
+    // abandon it automatically: it may be another live payment. Show both to a person.
+    throw new Error(`Key maps to operation ${proposal.operationId}, not ${stored.operationId}`);
+  }
+  if (!stored.approved && !await approve(proposal)) return null; // ask again: approval did not survive
+
+  const accountId = stored.intent.accountId;
+  const signer = await wallet.accounts.restoreSigner({ accountId, mnemonic });
+  try {
+    const binding = await wallet.accounts.attachSigner({ accountId, signer });
+    try {
+      if (binding.state !== 'ready') throw new Error('Signer is not ready');
+      return await wallet.send({ proposal }); // signs, then dispatches
+    } finally {
+      await binding.dispose();
+    }
+  } finally {
+    await signer.dispose();
+  }
+}
+
+/** For a fully finalized operation, after a sync: observe it, send it, or ask a person first. */
+export function nextMove(state: PaymentState): 'observe' | 'send' | 'ask' {
+  const seen = (s: string | undefined) => s === 'mempool' || s === 'mined';
+  if (state.steps.every(step => seen(step.observation?.state))) return 'observe';
+  // broadcast() resubmits every step that is not mined with confirmations, seen or not.
+  const submittable = state.steps.filter(step =>
+    !(step.observation?.state === 'mined' && (step.inclusion?.confirmations ?? 0) > 0));
+  if (submittable.some(step => step.expiry.reached === true)) {
+    throw new Error('A step expired: reconcile this operation before any replacement');
+  }
+  if (submittable.some(step => step.attempts.some(a => a.outcome === 'rejected'))) {
+    throw new Error('A submission was rejected: inspect it before any retry');
+  }
+  return submittable.some(step => step.attempts.length > 0) ? 'ask' : 'send';
+}
+
+export async function continueSigned(
+  wallet: WalletClient,
+  operationId: string,
+  confirmRetry: (state: PaymentState) => Promise<boolean>, // a person decides, after seeing every step
+): Promise<PendingPayment> {
+  const pending = await wallet.operations.resume({ operationId });
+  const before = await pending.snapshot();
+  const finalized = before.steps.filter(step => step.txid !== null).length;
+  if (finalized === 0 || finalized !== before.steps.length) {
+    throw new Error('Not fully finalized: check how far it got');
+  }
+  const synced = await wallet.sync();
+  if (!synced.targetReached) throw new Error('Sync stopped before reaching its target');
+
+  const state = await pending.snapshot();
+  const move = nextMove(state);
+  if (move === 'send' || (move === 'ask' && await confirmRetry(state))) {
+    await pending.broadcast(); // same bytes, every step not yet mined
+  }
+  return pending; // wait on this handle, as in Paying Bob
+}
+```
+
+</Accordion>
+<Accordion title="Going further: when you've lost the operation ID" id="finding-the-record">
+
+You don't strictly need your own file of operation IDs. When a wallet opens, it reconciles its operations locally, and `wallet.recovery` summarizes what that startup pass found. To find a payment whose ID you didn't save, list every operation a page at a time and read each record as in Listing 1:
+
+```ts title="discover.ts"
+import type { PaymentState, WalletClient } from '@zcashlabs/zcash.js';
+
+export async function discoverPayments(wallet: WalletClient) {
+  const operations: PaymentState[] = [];
+  let cursor: string | undefined;
+  do {
+    const page = await wallet.operations.list({ limit: 200, ...(cursor ? { cursor } : {}) });
+    operations.push(...page.items);
+    cursor = page.nextCursor ?? undefined;
+  } while (cursor);
+  return { recovery: wallet.recovery, operations };
+}
+```
+
+`operations.resume({ operationId })` gives back a `PendingPayment`, the same kind of handle `send` returned. It doesn't sign or send anything; it's the handle you wait on, and the one whose `broadcast()` Listing 7 calls.
+
+</Accordion>
+<Accordion title="Going further: what happens when the wallet opens" id="startup-network-behavior">
+
+By default the endpoint form opens with `recovery: { mode: 'offline' }`. It reconciles records locally and makes no network requests. `{ mode: 'online', timeoutMs: 15000 }` also observes recorded transactions within a bounded pass. Adding `rebroadcast` lets that pass retry bytes that were already dispatched at least once, a limited number of times:
+
+```ts title="recovery-policy.ts"
+import type { RecoveryPolicy } from '@zcashlabs/zcash.js';
+
+export const recovery: RecoveryPolicy = {
+  mode: 'online',
+  timeoutMs: 15_000,
+  rebroadcast: { mode: 'previously-dispatched', maxAttempts: 2, minIntervalMs: 30_000 },
+};
+```
+
+Startup recovery never sends a transaction for the first time, never resumes signing or proving, and never turns a proposal into a payment. If local reconciliation fails, the open fails. If the network pass fails, you still get a usable wallet, with `wallet.recovery.lastError` set.
+
+</Accordion>
+<Accordion title="Going further: how long funds stay locked">
+
+Every `PaymentState` has a `lockExpiryHeight`. A step that was signed but never mined also keeps its inputs spent until the chain reaches that step's `expiry.height`. So you can show signed-but-unsent funds as "locked until block N", where N is the larger of the two heights. Or catch up and call `pending.broadcast()` to send the same bytes. Aborting or timing out `wait()` cancels nothing: it doesn't erase attempts or release locks.
+
+</Accordion>
+<Accordion title="Going further: what each recovery value asks of you" id="structured-errors">
+
+`correct-input` means fix the argument the call names and call again. `configure` means fix configuration, such as an endpoint, proving parameters or a limit. `sync` means sync, then repeat the call. `reattach-signer` means attach the signer the account needs, or retry after the signer refused. `review-new-proposal` means the proposal is stale: propose again and have the user review again. `resume-operation` means continue that operation as this chapter shows, never start a new payment. `reopen` means the wallet is unusable and you open it again on the same storage. `none` means there's nothing to recover; retry only if `retryable` is true. `reconcile-exact-bytes` and `restore` are reserved, and the bundled runtime doesn't report them yet.
+
+After `reopen`, queued calls fail with `WORKER_CRASHED` and later calls with `CLOSED`. A write that the failing call had started may or may not have committed, so check `wallet.operations` before repeating any payment step. Error fields belong in your app's private state, not in shared telemetry.
+
+</Accordion>
+<Accordion title="Going further: cancelling and closing" id="cancel-and-close">
+
+Most calls take a `signal`. Pass a real `AbortSignal`, not an object shaped like one. Cancelling after a write or a dispatch can leave committed work behind, so check the operation journal before acting again. In rc.2 only, a queued wallet call fails with `ABORTED` as soon as its signal aborts, and a call the engine has already started gets 50 milliseconds to finish before it fails with `ABORTED`, its write's fate unknown.
+
+`await wallet.close()` stops taking calls and drains accepted work at safe points. In rc.2 only, `close()` settles within 30 seconds; an engine that hasn't finished by then is stopped, and `close()` rejects with `TIMEOUT`. Closing disposes the signer bindings the wallet tracks. It doesn't dispose what you own: signers, viewing handles and PCZT handles each need their own `dispose()`, in the same nested order our program uses.
+
+</Accordion>
+<Accordion title="Going further: backups" id="backups">
+
+There's no backup API. A recovery phrase restores an account's authority and, by rescanning, its history, but not a lost database's operation journal. On Linux, the repository documents copying a closed Node wallet directory while holding its `owner.lock` with `flock`. Never copy an open database, and never run the original and a restored copy side by side.
+
+</Accordion>
+</Accordions>
+
+## Summary
+
+A payment in zcash.js is a record that outlives the call that made it. After a crash or an error carrying an `operationId`, we never start a new payment. We read the record and look at how far the payment got. An unfinished one is proposed again under the same key and checked against the saved operation ID. A signed one is observed, or resubmitted byte for byte, and because `broadcast()` touches every step that isn't mined, a person decides whenever any of those steps was already sent.
+
+Next: [Testing on Regtest](/docs/tools/zcashjs/testing) runs Alice's payment on a private chain, where we can test all of this without real funds.
+
+<Accordions>
+<Accordion title="Sources">
+- Operations, phases and resume: zcash.js `docs/api/operations.md`.
+- Errors, recovery values and lifecycle: `docs/api/errors-lifecycle.md`.
+- Proposal lookup by key, and creating a new proposal on a miss: rc.1 `dist/src/wallet/propose-intent.js`.
+- Mixed finalization refused with `RECOVERY_REQUIRED`: rc.1 `dist/src/wallet/execute.js`.
+- `broadcast` submits every step not mined with confirmations, parents first: rc.1 `dist/src/wallet/payments.js` (`submitLocked`).
+- The `nextMove` output: run on Node 24.22.1 against hand-made `PaymentState` records, December 2026.
+- rc.2 cancellation and close timing: repository `CHANGELOG.md`.
+- Backups: `docs/api/wallet-runtime.md`.
+</Accordion>
+</Accordions>

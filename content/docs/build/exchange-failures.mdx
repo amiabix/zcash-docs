@@ -1,0 +1,395 @@
+---
+title: When deposits and withdrawals go wrong
+description: Make the exchange from the last chapter survive reorganizations and crashes, with a ledger that freezes instead of guessing and withdrawals that are recovered, never blindly retried.
+---
+
+Our exchange from the last chapter credits Alice once and pays her once, as long as the chain only grows and the process never dies. Neither is true for long. A reorganization can remove a block holding a deposit we've already credited. A crash can leave a withdrawal half sent, with no record of whether Alice was paid.
+
+The tempting fix for both is to try again. That's exactly where exchanges lose money. Credit a reorganized deposit a second time, or rebuild a withdrawal that was in fact mined, and someone is paid twice. In this chapter we'll build the opposite habit: when the exchange can prove what happened, it acts, and when it can't, it stops and asks a person.
+
+The ledger, the attempt records and the recovery rules here are one conservative design built on what Zakura and zcash.js guarantee. Neither tool provides them, and you may choose differently, but each rule is here because a simpler one pays twice somewhere.
+
+## Alice's disappearing deposit
+
+Let's start with the failure. Our exchange scans up to height 100 and credits Alice's 1 ZEC deposit, which was mined ten blocks earlier. A little later it scans again. This scan also ends at height 100, but the block there has a different hash, and Alice's deposit is nowhere in the history. The last few blocks were replaced by a reorganization, and the replacement doesn't contain her transaction, at least not yet.
+
+What should happen to Alice's 1 ZEC credit? The `credited` set from the last chapter can't even notice the question. It only ever adds credits, it forgets everything on restart, and it never looked at block hashes, so it would leave the credit in place, and Alice could withdraw money the exchange no longer has.
+
+The safe answer is to stop. Freeze withdrawals for every user of this account while someone checks the replacement chain, then credit or reverse according to what's really there. To notice the problem at all, the ledger needs to remember one thing: the height and hash of the block it last applied. That's the checkpoint, and the rest of this section builds around it.
+
+## A ledger that remembers where it was
+
+The ledger stops looking at deposits one at a time. Instead it applies complete views of one wallet account, each pinned to a point on the chain. Listing 1 shows the shape of a view and of the ledger that applies it.
+
+```ts title="Listing 1: deposits.ts"
+/** One output, keyed for life by (txid, pool, outputIndex). */
+export interface Observed { key: string; address: string | null; value: bigint; minedHeight: number | null }
+
+/** One complete view of one wallet account, pinned to a chain point and a wallet revision. */
+export interface ChainView {
+  scope: { network: string; walletId: string; accountId: AccountId };
+  height: number; hash: string; revision: string;
+  rows: readonly Observed[];
+}
+
+export interface Checkpoint { height: number; hash: string; generation: number }
+
+export interface DepositLedger {
+  /** The checkpoint last applied to this scope, if any. */
+  last(scope: ChainView['scope']): Promise<Checkpoint | null>;
+  /**
+   * ONE transaction holding the scope's row lock. If the scope is frozen, or its generation is
+   * not `expected`, write nothing and return false. Otherwise upsert the view's rows; rows of this
+   * scope missing from it get mined_height = NULL; eligible := owner known AND mined AND
+   * depth >= n in this view; post +value / -value wherever eligible changed; record
+   * (height, hash) and generation + 1; return true.
+   */
+  apply(view: ChainView, depth: number, expected: number | null): Promise<boolean>;
+  /** Stop crediting, reversing and withdrawing for this scope until an operator clears it. */
+  freeze(scope: ChainView['scope'], reason: string): Promise<void>;
+  /** Operator only. ONE transaction: apply this view exactly as `apply` does, then clear the freeze. */
+  resolveFreeze(view: ChainView, depth: number, operator: string): Promise<void>;
+}
+```
+
+A view's `scope` names the network, wallet and account it came from, and it travels inside the view. That matters more than it looks. If the ledger compared a view of account A against every row it holds, all of account B's deposits would look missing, and it would reverse them.
+
+The heart of the design is `apply`. For every output it holds, the ledger keeps one flag: is this output currently credited? An output is eligible when it has a known owner, is mined, and is at least `depth` blocks deep in this view. Each time an output's eligibility changes, the ledger posts its value once: plus when it becomes eligible, minus when it stops. A rescan that finds nothing new posts nothing. An output with no owner never becomes eligible and waits for review. All of that, and recording the view's checkpoint, happens in one database transaction that holds a lock on the scope's row.
+
+The `generation` settles races between workers. Each checkpoint carries a counter that goes up by one every time a view is applied. A worker reads the checkpoint, checks its view against it, and then asks `apply` to commit only if the generation is still the one it read. If another worker committed first, the generation has moved, `apply` writes nothing, and the slower worker throws its view away and starts again. So two workers can never commit in the wrong order.
+
+Clearing a freeze gets its own method for the same reason. If an operator cleared the freeze and then applied the corrected view in a second step, withdrawals could resume in between, against the old balances. `resolveFreeze` does both in one transaction.
+
+You implement `DepositLedger` in your own database. Listing 2 is a schema for it.
+
+```sql title="Listing 2"
+CREATE TABLE deposit_scopes (            -- one row per wallet account you reconcile
+  network TEXT, wallet_id TEXT, account_id TEXT,
+  last_height INTEGER, last_hash TEXT, frozen_reason TEXT,
+  generation BIGINT NOT NULL DEFAULT 0,  -- +1 on every applied view
+  PRIMARY KEY (network, wallet_id, account_id)
+);
+CREATE TABLE deposit_outputs (
+  network      TEXT    NOT NULL,
+  wallet_id    TEXT    NOT NULL,
+  account_id   TEXT    NOT NULL,
+  output_key   TEXT    NOT NULL,                -- txid:pool:outputIndex
+  user_id      TEXT,                            -- from the address assignment; NULL = review
+  value_zat    BIGINT  NOT NULL,
+  mined_height INTEGER,                         -- NULL while unmined or absent from the view
+  eligible     BOOLEAN NOT NULL DEFAULT FALSE,  -- currently credited to user_id
+  PRIMARY KEY (network, wallet_id, account_id, output_key)
+);
+```
+
+To apply a view, lock the scope's row with `SELECT … FOR UPDATE`, compare its generation with the expected one, write the view's rows and every balance posting, record the height, hash and new generation, and commit.
+
+## Reading one complete view
+
+A view has to be the whole truth at one moment, or applying it would reverse deposits that were merely missing from a partial read. Listing 3 shows how `readDepositView` differs from `readDeposits` in the last chapter.
+
+```ts title="Listing 3: deposits.ts"
+export async function readDepositView(
+  wallet: WalletClient, scope: ChainView['scope'],
+): Promise<ChainView | null> {
+  const status = await wallet.sync();
+  if (!status.targetReached || status.target === null) return null;
+  const { revision } = status.scan;
+  // --snip--
+    if (page.scan.revision !== revision || page.scan.scanComplete !== true
+      || page.scan.fullyScannedHeight !== status.target.height) return null;
+    // --snip--
+      if (tx === null || tx.scan.revision !== revision) return null;
+  // --snip--
+  if ((await wallet.getSyncStatus()).scan.revision !== revision) return null; // moved while reading
+  return { scope, height: status.target.height, hash: status.target.hash, revision, rows };
+}
+```
+
+It syncs first and takes the block the sync reached as the view's chain point. Then every history page and every transaction detail must come from the same wallet revision, and the scan must have reached exactly that block. After the read, the wallet must not have moved. If any of that fails, it returns `null`, and the ledger changes nothing until the next try. The full function is in the accordion at the end.
+
+## Freezing instead of guessing
+
+Now back to Alice. Before applying a view, `reconcile` in Listing 4 asks our own node two questions. Is the block this view ends at on the node's chain? And is the block the ledger applied last time still there?
+
+```ts title="Listing 4: deposits.ts"
+export async function reconcile(view: ChainView, ledger: DepositLedger, node: PublicClient, depth: number) {
+  const atView = await node.getBlockHeader({ height: view.height });
+  if (atView === null || atView.point.hash !== view.hash) return 'retry'; // not our node's chain
+  const last = await ledger.last(view.scope);
+  if (last !== null) {
+    const header = await node.getBlockHeader({ height: last.height });
+    const stillCanonical = header !== null && header.point.hash === last.hash;
+    if (!stillCanonical || view.height < last.height || (view.height === last.height && view.hash !== last.hash)) {
+      await ledger.freeze(view.scope, `reorg below ${last.height}`);
+      return 'frozen';
+    }
+  }
+  return (await ledger.apply(view, depth, last?.generation ?? null)) ? 'applied' : 'retry';
+}
+```
+
+The first question matters because the view came from lightwalletd, not from our node. If lightwalletd is on a branch our node never accepted, or our node hasn't reached that block yet, the view isn't evidence of anything. `reconcile` returns `retry` and changes nothing. A view that keeps failing this check means lightwalletd and the node disagree, which is worth an alert in its own right.
+
+If that block has been replaced, or the new view is lower, or it's at the same height with a different hash, then the chain changed underneath us. `reconcile` doesn't try to work out which branch is right. It credits nothing, reverses nothing and freezes the scope. While a scope is frozen, its users can't be credited and can't withdraw. That's Alice's case: the block at height 100 changed, so her account's scope is frozen before anyone can withdraw her old credit.
+
+If both checks pass, `reconcile` hands `apply` the generation it read. If another worker got there first, `apply` refuses, and `reconcile` returns `retry` too.
+
+Freezing sounds drastic, but picking the winning branch automatically is exactly where money goes wrong. An operator reviews the scope. Once the node's tip is past the fork by at least your confirmation depth, they read a fresh view, check it against the node as `reconcile` does, and call `resolveFreeze`, which posts whatever reversals and credits the new chain implies and clears the freeze in the same transaction. If Alice's deposit was mined again on the new branch, deep enough, she keeps her credit; if not, it's reversed before she can spend it. Zakura will never reorganize more than 1,000 blocks below its tip; to Zakura those blocks are final.
+
+## Withdrawals are attempts
+
+On to withdrawals. The last chapter named its withdrawal `withdrawal-w-1-attempt-1`, and now we'll see why. One withdrawal can need more than one attempt. The first might expire unmined, or be abandoned before it's signed. Each attempt gets its own idempotency key, and the exchange records which operation belongs to which attempt before anything is signed. Listing 5 starts an attempt.
+
+```ts title="Listing 5: withdrawals.ts"
+export interface Withdrawal { id: string; to: string; amount: bigint; maxFee: bigint }
+
+export async function startAttempt(
+  wallet: WalletClient, accountId: AccountId, w: Withdrawal, attempt: number,
+  record: (withdrawalId: string, attempt: number, operationId: string) => Promise<void>,
+  check: (proposal: Proposal) => boolean,
+) {
+  const proposal = await wallet.propose({
+    accountId, to: w.to, amount: w.amount, maxFee: w.maxFee,
+    idempotencyKey: `withdrawal-${w.id}-attempt-${attempt}`,
+  });
+  await record(w.id, attempt, proposal.operationId); // before anything is signed
+  if (!check(proposal)) {
+    await wallet.operations.abandon({ operationId: proposal.operationId });
+    return null;
+  }
+  return wallet.send({ proposal });
+}
+```
+
+Call it while holding a lock on the withdrawal's row. A retry of the same attempt reuses the key, and zcash.js finds the same operation instead of starting a second payment. A new attempt is a deliberate decision, and the rest of this chapter is about when it's safe. In `check`, look at the recipient, amount and fee, as Listing 7 of the last chapter did, and also at the expiry height of every step, which that simple version didn't check.
+
+## Recover an attempt
+
+After a crash or a timeout, reopen the same wallet database, resume the recorded operation and ask what state it's in. Listing 6 turns that state into one next step. The rule behind it is simple to say: allow a new attempt only when the SDK proves nothing was built, and send everything it can't prove to a person.
+
+```ts title="Listing 6: withdrawals.ts"
+export function nextAction(s: PaymentState, depth: number): Next {
+  const steps = s.steps;
+  if (steps.length === 0) return 'inspect';
+  if (steps.every(t => t.txid === null)) return s.phase === 'proposed' ? 'try-abandon' : 'inspect';
+  if (steps.some(t => t.txid === null)) return 'inspect';
+  const mined = steps.filter(t => t.inclusion !== null);
+  if (mined.length === steps.length) {
+    return steps.every(t => (t.inclusion?.confirmations ?? 0) >= depth) ? 'paid' : 'wait-depth';
+  }
+  if (mined.length > 0 || steps.some(t => t.expiry.reached === true)) return 'inspect';
+  if (steps.some(t => t.attempts.some(a => a.outcome === 'rejected'))) return 'inspect';
+  return steps.every(t => t.attempts.length === 0) ? 'broadcast' : 'observe';
+}
+
+export async function recoverAttempt(wallet: WalletClient, operationId: string, depth: number) {
+  const pending = await wallet.operations.resume({ operationId });
+  const state = await pending.snapshot();
+  return { state, next: nextAction(state, depth), pending };
+}
+```
+
+There are six answers, each with one safe response:
+
+- `try-abandon`: only a proposal exists, nothing built. Call `operations.abandon`, and start the next attempt only if that succeeds. If it fails, treat it as `inspect`.
+- `broadcast`: every step is signed but was never submitted, and nothing is mined or expired. Call `pending.broadcast()`, which sends the same bytes with the same transaction ID.
+- `observe`: submitted, nothing mined, nothing expired. Keep watching. Sending the same bytes again is safe; building a new attempt is not.
+- `wait-depth`: every step is mined, at least one not yet deep enough. Keep waiting.
+- `paid`: every step is mined at your depth. Verify the payment, as below, then close the withdrawal.
+- `inspect`: anything else, including some steps mined and others not, any step past its expiry, a rejected submission, or unfinished signing. Don't authorize a new attempt; a person reconciles it.
+
+Notice that `observe` covers the case people most often get wrong. A lost response from the server is not a failed withdrawal. Until a step's expiry height passes, the transaction can still be mined, and a second attempt could pay Alice twice. To let the wallet rebroadcast on startup, open it with an online recovery policy that allows `rebroadcast: { mode: 'previously-dispatched', … }`.
+
+## What counts as proof
+
+Before closing a withdrawal as `paid`, check that it paid the right person the right amount. Your node can prove part of that. Ask it with `getrawtransaction` and the verbose flag, `[txid, 1]`; the default form returns only the raw bytes, and having the bytes doesn't prove the transaction was mined. In the verbose answer, a positive `height` and `confirmations` mean the transaction is in a block on the node's best chain. A `height` of `-1` means a side chain, and no height at all means it's only in the mempool. The verbose answer also shows transparent outputs in the clear, including a payment to a TEX address.
+
+The node can't show a shielded recipient or amount, because those are encrypted. For a shielded withdrawal, the evidence for recipient and amount is your wallet's own record of the outputs it built, from `wallet.getTransaction({ txid })`, and the node confirms that the transaction is included.
+
+## Replacing an attempt in inspect
+
+Sometimes an attempt in `inspect` really did fail, and Alice still needs her money. An operator may authorize the next attempt, holding the lock on the withdrawal, only with evidence that the old attempt can never pay. Before anything else, write down what the attempt consists of: the transaction ID and expiry height of every step that isn't mined, and, for a two-step TEX attempt whose first step is mined, that first transaction's ID and the output index of the temporary transparent output it created.
+
+Then every one of these must hold.
+
+1. For each step that isn't mined, its expiry height is a real one, not zero, and your node's tip is past it by at least your confirmation depth. A transaction can't be mined after its expiry height, and the extra depth guards against a reorganization bringing back a chain where it was mined in time. The wallet's own idea of expiry was computed from the tip it last saw, so it doesn't count here.
+2. Asked with `getrawtransaction [txid, 1]`, your archive node doesn't have that step in a block on its best chain.
+3. For a TEX attempt with a mined first step, `gettxout` on your node for that exact transaction ID and output index, with mempool checking on, still returns the output with a positive `confirmations`: it's in a block on the best chain, and nothing, not even a mempool transaction, has spent it. Your wallet agrees, `wallet.listUtxos` showing that output as `spendState: 'unspent'`, and no other pending operation in your wallet is spending it.
+
+If any answer is unavailable, for example because the node is pruned, still syncing, or returns an error, the attempt stays in `inspect`. Missing evidence is never evidence of failure. Record the decision and the evidence with the withdrawal. For a batch with several recipients, verify each recipient before sending any part again.
+
+<Callout type="warn" title="Expiry alone is not proof">
+  Never start a new attempt because a withdrawal looks expired or timed out. Check each step's expiry height against your own node's tip, check that the original transaction isn't in a block there, and for a TEX attempt check the exact temporary output. Rebuilding a withdrawal that later mines pays the customer twice.
+</Callout>
+
+## Withdrawals to TEX addresses
+
+When a user withdraws to a TEX address, your wallet must pay it from transparent inputs only, as [ZIP 320](https://zips.z.cash/zip-0320) requires. If the funds are already transparent, one transaction does it. From shielded funds it takes two: the first moves the money to a fresh, temporary transparent address, and the second pays the TEX address from there. That's the detour on the right of the diagram in the last chapter.
+
+A zcash.js proposal can hold several steps like this, each listing the steps it `dependsOn`, and `check` should review all of them. If the first step is mined and the second expires, the money is sitting at the temporary address, which is why `nextAction` sends that case to `inspect`. And if the other exchange ever returns the funds, they arrive at that temporary address too, so your wallet must keep watching it.
+
+<Accordions>
+<Accordion title="The whole modules">
+
+```ts title="deposits.ts"
+import type { AccountId, PublicClient, WalletClient } from '@zcashlabs/zcash.js';
+
+/** One output, keyed for life by (txid, pool, outputIndex). */
+export interface Observed { key: string; address: string | null; value: bigint; minedHeight: number | null }
+
+/** One complete view of one wallet account, pinned to a chain point and a wallet revision. */
+export interface ChainView {
+  scope: { network: string; walletId: string; accountId: AccountId };
+  height: number; hash: string; revision: string;
+  rows: readonly Observed[];
+}
+
+export interface Checkpoint { height: number; hash: string; generation: number }
+
+export interface DepositLedger {
+  /** The checkpoint last applied to this scope, if any. */
+  last(scope: ChainView['scope']): Promise<Checkpoint | null>;
+  /**
+   * ONE transaction holding the scope's row lock. If the scope is frozen, or its generation is
+   * not `expected`, write nothing and return false. Otherwise upsert the view's rows; rows of this
+   * scope missing from it get mined_height = NULL; eligible := owner known AND mined AND
+   * depth >= n in this view; post +value / -value wherever eligible changed; record
+   * (height, hash) and generation + 1; return true.
+   */
+  apply(view: ChainView, depth: number, expected: number | null): Promise<boolean>;
+  /** Stop crediting, reversing and withdrawing for this scope until an operator clears it. */
+  freeze(scope: ChainView['scope'], reason: string): Promise<void>;
+  /** Operator only. ONE transaction: apply this view exactly as `apply` does, then clear the freeze. */
+  resolveFreeze(view: ChainView, depth: number, operator: string): Promise<void>;
+}
+
+/** Read one consistent view, or null. Never partial. */
+export async function readDepositView(
+  wallet: WalletClient, scope: ChainView['scope'],
+): Promise<ChainView | null> {
+  const status = await wallet.sync();
+  if (!status.targetReached || status.target === null) return null;
+  const { revision } = status.scan;
+  const rows: Observed[] = [];
+  let cursor: string | undefined;
+  do {
+    const page = await wallet.getHistory({ accountId: scope.accountId, limit: 200, ...(cursor ? { cursor } : {}) });
+    if (page.scan.revision !== revision || page.scan.scanComplete !== true
+      || page.scan.fullyScannedHeight !== status.target.height) return null;
+    for (const entry of page.items) {
+      if (entry.totalReceived === 0n) continue;
+      const tx = await wallet.getTransaction({ txid: entry.txid });
+      if (tx === null || tx.scan.revision !== revision) return null;
+      for (const out of tx.outputs) {
+        if (!out.receivingAccountIds.includes(scope.accountId)) continue;
+        if (out.isChange === true || out.sendingAccountIds.includes(scope.accountId)) continue; // our change
+        if (out.value === null) return null;
+        rows.push({ key: `${out.txid}:${out.pool}:${out.outputIndex}`, address: out.address,
+          value: out.value, minedHeight: entry.minedHeight });
+      }
+    }
+    cursor = page.nextCursor ?? undefined;
+  } while (cursor);
+  if ((await wallet.getSyncStatus()).scan.revision !== revision) return null; // moved while reading
+  return { scope, height: status.target.height, hash: status.target.hash, revision, rows };
+}
+
+/**
+ * Apply a view only if the chain point last applied is still on the node's chain.
+ * Any reorg that touches this scope freezes it for an operator instead.
+ */
+export async function reconcile(view: ChainView, ledger: DepositLedger, node: PublicClient, depth: number) {
+  const atView = await node.getBlockHeader({ height: view.height });
+  if (atView === null || atView.point.hash !== view.hash) return 'retry'; // not our node's chain
+  const last = await ledger.last(view.scope);
+  if (last !== null) {
+    const header = await node.getBlockHeader({ height: last.height });
+    const stillCanonical = header !== null && header.point.hash === last.hash;
+    if (!stillCanonical || view.height < last.height || (view.height === last.height && view.hash !== last.hash)) {
+      await ledger.freeze(view.scope, `reorg below ${last.height}`);
+      return 'frozen';
+    }
+  }
+  return (await ledger.apply(view, depth, last?.generation ?? null)) ? 'applied' : 'retry';
+}
+```
+
+```ts title="withdrawals.ts"
+import type { AccountId, PaymentState, Proposal, WalletClient } from '@zcashlabs/zcash.js';
+
+export interface Withdrawal { id: string; to: string; amount: bigint; maxFee: bigint }
+
+/**
+ * One business withdrawal can have several attempts; each has its own key and operation.
+ * Call this while holding a lock on the withdrawal row, and only for attempt 1 or after the
+ * previous attempt's 'try-abandon' succeeded or an operator resolved its 'inspect'.
+ */
+export async function startAttempt(
+  wallet: WalletClient, accountId: AccountId, w: Withdrawal, attempt: number,
+  record: (withdrawalId: string, attempt: number, operationId: string) => Promise<void>,
+  check: (proposal: Proposal) => boolean,
+) {
+  const proposal = await wallet.propose({
+    accountId, to: w.to, amount: w.amount, maxFee: w.maxFee,
+    idempotencyKey: `withdrawal-${w.id}-attempt-${attempt}`,
+  });
+  await record(w.id, attempt, proposal.operationId); // before anything is signed
+  if (!check(proposal)) {
+    await wallet.operations.abandon({ operationId: proposal.operationId });
+    return null;
+  }
+  return wallet.send({ proposal });
+}
+
+export type Next =
+  | 'try-abandon' // only a proposal exists: abandon it; a new attempt only if abandon succeeds
+  | 'broadcast'   // signed, never submitted, nothing mined or expired: send the same bytes
+  | 'observe'     // submitted, nothing mined, nothing expired: keep watching
+  | 'wait-depth'  // every step mined, some below your depth
+  | 'paid'        // every step mined at your depth: verify the payment, then close
+  | 'inspect';    // anything else, including partly mined or expired steps: a person decides
+
+export function nextAction(s: PaymentState, depth: number): Next {
+  const steps = s.steps;
+  if (steps.length === 0) return 'inspect';
+  if (steps.every(t => t.txid === null)) return s.phase === 'proposed' ? 'try-abandon' : 'inspect';
+  if (steps.some(t => t.txid === null)) return 'inspect';
+  const mined = steps.filter(t => t.inclusion !== null);
+  if (mined.length === steps.length) {
+    return steps.every(t => (t.inclusion?.confirmations ?? 0) >= depth) ? 'paid' : 'wait-depth';
+  }
+  if (mined.length > 0 || steps.some(t => t.expiry.reached === true)) return 'inspect';
+  if (steps.some(t => t.attempts.some(a => a.outcome === 'rejected'))) return 'inspect';
+  return steps.every(t => t.attempts.length === 0) ? 'broadcast' : 'observe';
+}
+
+export async function recoverAttempt(wallet: WalletClient, operationId: string, depth: number) {
+  const pending = await wallet.operations.resume({ operationId });
+  const state = await pending.snapshot();
+  return { state, next: nextAction(state, depth), pending };
+}
+```
+
+</Accordion>
+</Accordions>
+
+## Summary
+
+The exchange now has one reflex for every surprise: act on what it can prove and stop on what it can't. Its ledger applies only views that its own node vouches for, one account at a time and in a fixed order, credits and reverses from a single rule, and freezes instead of choosing between branches of a reorganized chain. Its withdrawals are attempts with their own keys, recorded before signing, and a new attempt needs either a proven abandon or a person who has checked the old one against your own node.
+
+Next, let's stand up that node: [Run a node](/docs/build/run-a-node).
+
+<Accordions>
+<Accordion title="Sources">
+- Sync targets, scan revisions and nullable transaction details: zcash.js 1.0.0-rc.1 `dist/src/types.d.ts`; `bindings/crates/core/src/wallet/query.rs`.
+- Operation phases, `resume`, `abandon` and `broadcast`: zcash.js `docs/api/operations.md`, `docs/api/proposals.md`.
+- Expiry `reached` is computed from the observed tip: zcash.js `bindings/crates/core/src/wallet/payment.rs`.
+- `getrawtransaction` verbosity, `height` and `confirmations`, and shielded outputs as ciphertext: Zakura `crates/zakura-rpc/src/methods.rs`, `crates/zakura-rpc/src/methods/types/transaction.rs`.
+- `gettxout` and its mempool flag: Zakura `crates/zakura-rpc/src/methods.rs`.
+- Wallet inventory limits: zcash.js `docs/api/queries.md`.
+- The wallet's sync target comes from its light source: zcash.js `docs/api/sync.md`.
+- TEX two-step payments: [ZIP 320](https://zips.z.cash/zip-0320).
+- The ledger, attempt and recovery rules are this guide's design, reviewed against those sources.
+</Accordion>
+</Accordions>

@@ -1,0 +1,57 @@
+---
+title: Troubleshooting
+description: Find the layer that failed, match the symptom, and recover without losing a payment or another instance.
+---
+
+Start from what you're seeing. If a payment timed out, keep its key and go straight to [A payment response was lost](#a-payment-response-was-lost). If `ths` itself won't start, begin with `ths doctor`, or `ths doctor --docker`. If the instance is up but you're not sure where, run `ths --name <NAME> status` and `ths --name <NAME> endpoints --json`. If the dashboard is up but balances look old, check `wallet_sync` and `settlement_blocker` in `GET /api/v1/status`. Otherwise, find your symptom in the table below.
+
+Logs: `ths logs app`, `ths logs zakura`, `ths logs lightwalletd`; add `-f` to follow.
+
+## Symptoms
+
+| You see | What it means, what to do |
+| --- | --- |
+| `ths: command not found` | The install aborted (read its error and rerun), or `~/.local/bin` is not on `PATH`. Check `ls ~/.local/bin/ths`. |
+| `the native runtime for ths ... is not installed` | Retry `ths start`, which installs it for a release launcher, or rerun the installer. A source build needs `--runtime-dir` or `THS_RUNTIME_DIR`. Or use `--docker`. |
+| `Docker is not reachable` | Only `--docker` needs Docker. `docker version` must answer without `sudo`. Then `ths doctor --docker`. |
+| `port 32805 is already in use on 127.0.0.1` | Another instance probably holds it (`ths list`). Start this one with `ths --name <NAME> start --port-offset 10`. |
+| `instance <NAME> does not exist`, or a wrong endpoint | `ths list`, then use the same `--name` everywhere and read ports from `ths endpoints --json`. |
+| Startup never prints `is ready` | Read the printed error, then `ths logs zakura -f`, `ths logs lightwalletd -f`, `ths logs app -f`. Keep any reported `lifecycle-recovery.json`. |
+| A send, faucet or mine returns 503 during startup | Side-effecting POSTs don't wait: they return 503 at once, before the payment details are validated. Wait until `GET /api/v1/health` returns 200, then retry with the same key. |
+| Network shows a new block, Wallet shows old balances | Expected for a moment. Check `wallet_sync.state`, observed and scanned heights and hashes. Wait for `ready`; require `settled: true` if alignment matters. |
+| "Insufficient spendable funds" | Run `ths wallet quote` for that account and route, and compare with `max_zatoshi`, not the displayed total. Check the source pool and that wallet sync is `ready`. |
+| Activity stuck at `broadcast` | Auto-mining may have failed, or the mode is `manual`. Save the txid; mine a block (`ths mine 1`) and recheck. Do not resend with a new key. |
+| A `ths mine` timed out | Read `GET /api/v1/mining/jobs`, then the tip height and hash. Rerun `ths mine` with the same count to resume the saved job. |
+| HTTP 409 on a payment | The key was reused for a different payment. Use the original details, or a new key for a genuinely new payment. Waiting does not help. |
+| HTTP 409 on a mining job | Either the key was already used with a different block count (waiting does not help; use the original count or a new key), or another manual job or chain operation is active (retry after it finishes). |
+| HTTP 409 on reorg or rollback | A mining job, payment execution or another chain operation holds its lock. Retry after it finishes, and check the tip first. |
+| HTTP 503 on a new mining job | Either startup is not finished, or the server has reached 1,024 mining jobs in its lifetime. Existing jobs stay readable; a fresh instance starts a new history. |
+
+## A payment response was lost
+
+Keep the original request, its key and any txid. Then read before writing:
+
+```bash
+curl -fsS "$THS_API_URL/api/v1/activity?idempotency_key=<key>"
+curl -fsS "$THS_API_URL/api/v1/faucet/address?idempotency_key=<key>"   # address faucet
+```
+
+The first covers sends and account faucets; the second covers faucet payments to an address. Both are read-only and keep working while dependencies are down. Then resume through the caller that made the request; [Retries and failures](/docs/tools/thus-spoke-zakura/retries#resuming-through-the-same-caller) explains each caller. Rerun a CLI command only if its last run ended without a terminal result. An empty result does not prove nothing happened.
+
+`confirmed` activity and `settled: true` answer different questions: the first is inclusion the server observed; the second is node, index and wallet agreeing on one tip.
+
+## Reset and recovery
+
+`ths --name <NAME> reset --force` removes one instance's processes or containers and data. It never touches another instance. Verified deletion is permanent: chain, wallet, keys and test funds are gone.
+
+Cleanup has its own 120-second budget. If it is incomplete or uncertain, the command exits nonzero and keeps `lifecycle-recovery.json` and any `instance.json` at the path it reports. Then:
+
+- Do not delete the recovery files by hand.
+- Restore Docker connectivity if that was the problem, and rerun `ths --name <NAME> reset --force` for the same instance.
+- Do not prune shared Docker resources. Recovery removes only resources it can prove belong to this instance.
+
+<Callout type="warn" title="Still Regtest only">
+  The seed is fixed and public. Never use THS addresses or keys for real ZEC, and never expose these services beyond `127.0.0.1`.
+</Callout>
+
+Next: back to [Getting started](/docs/tools/thus-spoke-zakura), or continue to the zcash.js section to build a wallet against this network.

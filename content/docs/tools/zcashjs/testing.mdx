@@ -1,0 +1,300 @@
+---
+title: Testing on Regtest
+description: Use the @zcashlabs/zcash.js/testing entry to start a private Thus Spoke Zakura chain from a test, fund Alice, pay Bob, and check the result.
+---
+
+How do you test a wallet? Testnet is slow and unpredictable. Blocks arrive every couple of minutes, faucets run dry, and you can't make the chain reorganize when your test needs it to. What we want is a chain of our own that mines a block the moment we ask.
+
+[Thus Spoke Zakura](/docs/tools/thus-spoke-zakura), or THS, runs exactly that: a private Regtest chain on your machine. zcash.js ships a Node-only entry point, `@zcashlabs/zcash.js/testing`, that starts a fresh THS sandbox for each test and lets the test drive it. In this chapter we'll write one test that does the whole story of this book: fund Alice with 3 ZEC, have her pay Bob 1 ZEC, and check that Bob got it.
+
+<ZjsTestingTHS />
+
+The picture shows who does what. Our test gets a handle to the sandbox, which runs a Zakura node, a lightwalletd and THS's own wallet with a treasury for funding. Our SDK wallets talk to the sandbox's lightwalletd like any other server.
+
+## What you need
+
+The helper runs on Node only; the browser and React Native builds don't include it. It also needs a native THS install: a THS launcher that supports `start --native --json`, plus its native runtime bundle. The helper never downloads executables and doesn't support starting THS in Docker. The repository notes that native bundles aren't published yet, so build one locally, as [Install Thus Spoke Zakura](/docs/tools/thus-spoke-zakura) describes. By default the helper looks for `ths` on your `PATH`; pass `executable` and `runtimeDir` to point elsewhere.
+
+## A chain for each test
+
+Every test starts the same way. Listing 1 asks for a fresh sandbox and describes its network to zcash.js.
+
+```ts title="Listing 1"
+test('Alice pays Bob 1 ZEC', { timeout: 600_000 }, async t => {
+  await withTestTHS(async ths => {
+    const config = ths.config();
+    const network = await defineNetwork({
+      identity: config.instance,
+      genesisHash: blockHash(config.genesisHash),
+      ...encodeNetworkParameters({
+        encoding: 'regtest', Overwinter: 1, Sapling: 1, Blossom: 1, Heartwood: 1,
+        Canopy: 1, Nu5: 1, Nu6: 1, Nu6_1: 1, Nu6_2: 1, Nu6_3: 1, Nu7: 1,
+      }),
+    });
+```
+
+`withTestTHS` starts a new sandbox, runs our callback only once startup has succeeded, and always waits for shutdown afterwards, even when an assertion throws. If both the test and the shutdown fail, it throws an `AggregateError` that keeps both, the test's error first. We also pass it Node's `t.signal` at the end of the call, so a cancelled or timed-out test shuts the sandbox down too.
+
+`config()` gives us the sandbox's instance name and genesis hash, which is all `defineNetwork` needs besides the upgrade schedule. Here every upgrade is active from block 1, the same schedule the repository's own test uses.
+
+## Alice and Bob, each with a wallet
+
+In real life Alice and Bob would each run their own app, so the test gives each of them a separate wallet. Listing 2 opens one and gives it an account, which is the same work our program did in [A wallet and an account](/docs/tools/zcashjs/open-wallet).
+
+```ts title="Listing 2"
+async function openWithAccount(lightwalletd: string, network: Network, phrase: string): Promise<Side> {
+  const wallet = await createWalletClient(lightwalletd, { network, storage: { kind: 'memory' } });
+  let signer: MemorySigner | undefined;
+  try {
+    await synced(wallet); // accounts.create takes its birthday from the last sync
+    const created = await wallet.accounts.create({ mnemonic: new TextEncoder().encode(phrase) });
+    signer = created.signer;
+    const binding = await wallet.accounts.attachSigner({ accountId: created.account.id, signer });
+    assert.equal(binding.state, 'ready');
+    return { wallet, account: created.account, signer, binding };
+  } catch (error) {
+    const owned = signer;
+    await cleanupAfter([error], [
+      () => wallet.close(),
+      async () => { await owned?.dispose(); },
+    ]);
+    throw error; // not reached: cleanupAfter always throws here
+  }
+}
+```
+
+`openWithAccount` does everything our program did in its first chapter, in one call: it opens a wallet, syncs it so the account gets a birthday, creates the account, attaches its signer and checks the binding is ready. What it hands back is a wallet ready to receive funds. If setup fails partway, it closes whatever it had opened before the error leaves the function, and `cleanupAfter`, which is in the whole test at the end of this chapter, reports any failure during that cleanup along with the original error instead of hiding it. A test that leaks a wallet or swallows a cleanup error can stay green when it shouldn't.
+
+## Funding Alice
+
+Now Alice needs money. Listing 3 pays her from the sandbox's treasury.
+
+```ts title="Listing 3"
+      const aliceAddress = await alice.wallet.addresses.next({ accountId: alice.account.id, request: IRONWOOD_ONLY });
+      await ths.fundAddress(aliceAddress.address, parseZec('3'), { idempotencyKey: 'fund-alice-3-zec' });
+      await ths.produceBlock(5);
+      await synced(alice.wallet);
+      const funded = await alice.wallet.getBalance({ accountId: alice.account.id });
+      assert.equal(funded.amounts?.ironwood.spendable, parseZec('3'));
+```
+
+`fundAddress` sends the payment and waits for it to be broadcast, but it doesn't mine. So we mine five blocks ourselves, then sync Alice's wallet. That order matters, and it's worth remembering: THS waits until its node, indexer and own wallet agree after every block it produces, but our SDK wallet still needs its own `sync()` to see anything.
+
+The funding key protects retries. Within one sandbox, calling `fundAddress` again with the same key, address and amount returns the same payment instead of paying twice, and changing the address or amount under that key is refused. Each `withTestTHS` call starts a fresh sandbox, so the key protects retries inside a test, not across runs.
+
+## Paying Bob, and checking the plan
+
+Listing 4 is the payment. It's the same propose-review-send flow as [Paying Bob](/docs/tools/zcashjs/send-and-shield), with assertions where Alice's review screen would be.
+
+```ts title="Listing 4"
+      const bobAddress = await bob.wallet.addresses.next({ accountId: bob.account.id, request: IRONWOOD_ONLY });
+      const proposal = await alice.wallet.propose({
+        accountId: alice.account.id, to: bobAddress.address, amount: parseZec('1'),
+        idempotencyKey: 'alice-pays-bob',
+      });
+      assert.equal(proposal.steps.length, 1);
+      const payments = proposal.steps[0].outputs.filter(output => output.kind === 'payment');
+      assert.equal(payments.length, 1);
+      assert.equal(payments[0]?.address, bobAddress.address);
+      assert.equal(payments[0]?.pool, 'ironwood');
+      assert.equal(payments[0]?.amount, parseZec('1'));
+      assert.ok(proposal.totalFee > 0n);
+      const pending = await alice.wallet.send({ proposal, signal: AbortSignal.timeout(180_000) });
+      await ths.produceBlock(3);
+      await synced(alice.wallet);
+      await pending.wait({ confirmations: 3, timeoutMs: 30_000 });
+```
+
+The test checks what a careful person would: one transaction, one payment, to Bob's exact address, into Ironwood, for exactly 1 ZEC, with a fee. Only then does it send that same proposal. Then we mine three blocks, sync, and wait for three confirmations. On Regtest nothing else is producing blocks, so we sync once by hand instead of running `watchSync` in the background.
+
+## Did Bob get it?
+
+Last, Listing 5 checks the other side.
+
+```ts title="Listing 5"
+      await synced(bob.wallet);
+      const received = await bob.wallet.getBalance({ accountId: bob.account.id });
+      assert.equal(received.amounts?.ironwood.total, parseZec('1'));
+```
+
+Bob's wallet finds the note the only way any wallet can: by syncing and trying to decrypt what's new. If his Ironwood total is 1 ZEC, the payment worked end to end.
+
+Compile the test and run it with `node --test`, or use a runner that loads TypeScript directly.
+
+<Callout type="warn" title="What we've checked">
+  This test typechecks against the published `1.0.0-rc.1` with strict `tsc --noEmit`. It hasn't been run for these docs, because running it needs a native THS launcher and runtime, and the repository's testing guide says native bundles must still be built locally. It follows the repository's own THS integration test, `tests/integration/ths-testing.mjs`, which funds an SDK wallet, sends a payment and checks balances the same way. Run it on your machine before you rely on it.
+</Callout>
+
+<Accordions>
+<Accordion title="The whole test" id="alice-pays-bob-on-regtest">
+
+```ts title="alice-pays-bob.test.ts"
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  blockHash, createWalletClient, defineNetwork, encodeNetworkParameters, parseZec,
+} from '@zcashlabs/zcash.js';
+import type { AccountRecord, MemorySigner, Network, SignerBinding, WalletClient } from '@zcashlabs/zcash.js';
+import { withTestTHS } from '@zcashlabs/zcash.js/testing';
+
+const ALICE = 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about';
+const BOB = 'zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo wrong';
+const IRONWOOD_ONLY = { format: 'unified', transparent: 'omit', sapling: 'omit', ironwood: 'require' } as const;
+
+async function synced(wallet: WalletClient) {
+  const status = await wallet.sync({ signal: AbortSignal.timeout(60_000) });
+  assert.equal(status.targetReached, true);
+}
+
+type Side = { wallet: WalletClient; account: AccountRecord; signer: MemorySigner; binding: SignerBinding };
+
+/** Runs every cleanup step; throws the original error and all cleanup failures together. */
+async function cleanupAfter(original: unknown[], steps: (() => Promise<void>)[]) {
+  const failures = [...original];
+  for (const step of steps) {
+    try { await step(); } catch (error) { failures.push(error); }
+  }
+  if (failures.length === 1) throw failures[0];
+  if (failures.length > 1) throw new AggregateError(failures, 'Failed, and cleanup failed too');
+}
+
+async function openWithAccount(lightwalletd: string, network: Network, phrase: string): Promise<Side> {
+  const wallet = await createWalletClient(lightwalletd, { network, storage: { kind: 'memory' } });
+  let signer: MemorySigner | undefined;
+  try {
+    await synced(wallet); // accounts.create takes its birthday from the last sync
+    const created = await wallet.accounts.create({ mnemonic: new TextEncoder().encode(phrase) });
+    signer = created.signer;
+    const binding = await wallet.accounts.attachSigner({ accountId: created.account.id, signer });
+    assert.equal(binding.state, 'ready');
+    return { wallet, account: created.account, signer, binding };
+  } catch (error) {
+    const owned = signer;
+    await cleanupAfter([error], [
+      () => wallet.close(),
+      async () => { await owned?.dispose(); },
+    ]);
+    throw error; // not reached: cleanupAfter always throws here
+  }
+}
+
+function closeSide(side: Side) {
+  return cleanupAfter([], [
+    () => side.binding.dispose(),
+    () => side.wallet.close(),
+    () => side.signer.dispose(),
+  ]);
+}
+
+test('Alice pays Bob 1 ZEC', { timeout: 600_000 }, async t => {
+  await withTestTHS(async ths => {
+    const config = ths.config();
+    const network = await defineNetwork({
+      identity: config.instance,
+      genesisHash: blockHash(config.genesisHash),
+      ...encodeNetworkParameters({
+        encoding: 'regtest', Overwinter: 1, Sapling: 1, Blossom: 1, Heartwood: 1,
+        Canopy: 1, Nu5: 1, Nu6: 1, Nu6_1: 1, Nu6_2: 1, Nu6_3: 1, Nu7: 1,
+      }),
+    });
+
+    const opened: Side[] = [];
+    const failures: unknown[] = [];
+    try {
+      const alice = await openWithAccount(config.lightwalletd, network, ALICE);
+      opened.push(alice);
+      const bob = await openWithAccount(config.lightwalletd, network, BOB);
+      opened.push(bob);
+
+      // Fund Alice with one 3 ZEC payment, then mine past 3 confirmations.
+      const aliceAddress = await alice.wallet.addresses.next({ accountId: alice.account.id, request: IRONWOOD_ONLY });
+      await ths.fundAddress(aliceAddress.address, parseZec('3'), { idempotencyKey: 'fund-alice-3-zec' });
+      await ths.produceBlock(5);
+      await synced(alice.wallet);
+      const funded = await alice.wallet.getBalance({ accountId: alice.account.id });
+      assert.equal(funded.amounts?.ironwood.spendable, parseZec('3'));
+
+      // Alice proposes, the test reviews the proposal as her UI would, then she sends it.
+      const bobAddress = await bob.wallet.addresses.next({ accountId: bob.account.id, request: IRONWOOD_ONLY });
+      const proposal = await alice.wallet.propose({
+        accountId: alice.account.id, to: bobAddress.address, amount: parseZec('1'),
+        idempotencyKey: 'alice-pays-bob',
+      });
+      assert.equal(proposal.steps.length, 1);
+      const payments = proposal.steps[0].outputs.filter(output => output.kind === 'payment');
+      assert.equal(payments.length, 1);
+      assert.equal(payments[0]?.address, bobAddress.address);
+      assert.equal(payments[0]?.pool, 'ironwood');
+      assert.equal(payments[0]?.amount, parseZec('1'));
+      assert.ok(proposal.totalFee > 0n);
+      const pending = await alice.wallet.send({ proposal, signal: AbortSignal.timeout(180_000) });
+      await ths.produceBlock(3);
+      await synced(alice.wallet);
+      await pending.wait({ confirmations: 3, timeoutMs: 30_000 });
+
+      // Bob's own sync finds the note.
+      await synced(bob.wallet);
+      const received = await bob.wallet.getBalance({ accountId: bob.account.id });
+      assert.equal(received.amounts?.ironwood.total, parseZec('1'));
+    } catch (error) {
+      failures.push(error);
+    }
+    // Close whatever opened, even if Bob's setup failed after Alice's, and do not hide cleanup failures.
+    for (const result of await Promise.allSettled(opened.map(closeSide))) {
+      if (result.status === 'rejected') failures.push(result.reason);
+    }
+    if (failures.length === 1) throw failures[0];
+    if (failures.length > 1) throw new AggregateError(failures, 'Test and cleanup failed'); // test error first
+  }, { signal: t.signal });
+});
+```
+
+</Accordion>
+<Accordion title="Going further: reorgs, rollbacks and other controls" id="sandbox-controls">
+
+Besides `config`, `fundAddress` and `produceBlock`, the sandbox handle can `reorg(depth, { keepTransactions })` to replace recent blocks, optionally putting their transactions back in, and `rollback(depth)` to remove recent blocks with nothing in their place. `rpc(method, params)` calls a node method directly; it isn't retried or followed by settlement, so call `waitUntilSettled()` afterwards. [API reference](/docs/tools/zcashjs/api-reference#testing) lists the limits of each.
+
+After a `reorg`, a plain sync is enough. After a `rollback`, call `wallet.rewind({ height })` with the new tip before syncing, because a sync alone can't tell a rollback from a lagging server; [Syncing and balances](/docs/tools/zcashjs/sync#reorganizations-and-rollbacks) explains. Chain operations are never retried automatically, because a timed-out `reorg` may already have changed the chain. `timeoutMs`, 180,000 by default, bounds each THS operation, not your whole test. Concurrent `withTestTHS` calls get separate sandboxes.
+
+A good suite has one Regtest test for each payment path your app has, including a reorg and a rollback.
+
+</Accordion>
+<Accordion title="Going further: one sandbox for many tests" id="manual-lifecycle">
+
+To share a sandbox across tests, start it in a setup hook and stop it in teardown, registering the teardown before you await startup.
+
+```ts title="shared-sandbox.ts"
+import { createTestTHSClient } from '@zcashlabs/zcash.js/testing';
+
+export async function sharedSandbox() {
+  const ths = createTestTHSClient({ timeoutMs: 180_000 });
+  try {
+    const config = await ths.start();
+    console.log(config.lightwalletd);
+    await ths.produceBlock(10);
+    await ths.reorg(2, { keepTransactions: true });
+    await ths.rollback(1);
+  } finally {
+    await ths.stop();
+  }
+}
+```
+
+`start()` resolves to the same frozen config as `config()`, and each restart after `stop()` uses a fresh instance name. The helper only accepts its own validated instance on loopback addresses, and rejects redirects and responses from other instances. Always await `stop()` in `finally`.
+
+</Accordion>
+</Accordions>
+
+## Summary
+
+A private Regtest chain turns wallet tests from slow and flaky into fast and repeatable. `withTestTHS` gives each test its own chain and always cleans it up; we fund Alice from the treasury, mine blocks when we want them, and sync our own wallets after every change to the chain. The test we wrote checks the whole book in one go, including the review a person would do before sending.
+
+Next: [Signing somewhere else](/docs/tools/zcashjs/signing-and-pczt) moves Alice's keys out of the app.
+
+<Accordions>
+<Accordion title="Sources">
+- Testing entry, requirements, `fundAddress`, settlement and controls: zcash.js `docs/api/testing.md` and rc.1 `dist/src/testing.d.ts`.
+- The repository's own end-to-end test: `tests/integration/ths-testing.mjs`.
+- Native THS bundles must be built locally: `docs/api/testing.md`.
+</Accordion>
+</Accordions>

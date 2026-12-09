@@ -1,0 +1,514 @@
+---
+title: Accept payments
+description: Turn the first-payment program into a tiny shop that knows which order each payment is for and when it is safe to ship.
+---
+
+In the last chapter Alice paid Bob, and Bob's wallet found the money. Now suppose Bob runs a shop. Alice orders a few things that cost 1 ZEC each, and Bob needs to answer two questions before he ships any of them. Which order is each payment for? And has it been buried deep enough in the chain that it won't disappear?
+
+A bank transfer answers the first question with a reference field that the bank shows to both sides. A shielded payment has nothing like that on the outside. Someone reading the chain can see that a transaction happened and what fee it paid, but not the amount, the memo or the address it was sent to. So Bob has to set things up when he asks for the payment, in a way that lets his own wallet recognise it later.
+
+In this chapter we'll build that loop for three orders on the local chain. The trick turns out to be simple: give every order its own address. The [next chapter](/docs/build/shop-failures) looks at everything that can go wrong around it.
+
+<MerchantFlow />
+
+The picture shows the whole journey of one order. Bob issues a fresh address and a payment request. Alice pays. Bob's wallet syncs, decides which order the payment belongs to, and waits for enough confirmations before he ships. Anything the shop can't place with certainty goes to a person instead of being guessed at.
+
+## Setting up
+
+We'll grow the program from [Your first shielded payment](/docs/build/first-payment). Copy `first-payment.mts` to `shop.mts`. First, replace its import block with Listing 1, because the shop needs a few more things from zcash.js.
+
+```ts title="Listing 1"
+import {
+  addresses, blockHash, createWalletClient, defineNetwork, encodeNetworkParameters, formatZec,
+  getConsensusContext, parseZec,
+} from '@zcashlabs/zcash.js';
+import type { AccountId, MemorySigner, Memo, Network, SignerBinding, WalletClient } from '@zcashlabs/zcash.js';
+import { withTestTHS } from '@zcashlabs/zcash.js/testing';
+```
+
+Keep the first-payment program's Listings 1 to 4, which start a chain, open a wallet, create Alice and Bob, and give Alice 3 ZEC. Delete its Listings 5 to 7: this time Alice won't simply pay Bob, she'll pay for orders. From here on, a listing number means one of this chapter's listings.
+
+Bob's account is now the shop. It never needs to spend anything in this chapter, which is lucky, because the first-payment program threw his signer away.
+
+## One address per order
+
+Let's start with some orders. Add Listing 2 where the first-payment program's Listing 5 used to be. It calls `paymentUri`, which we'll write next.
+
+```ts title="Listing 2"
+    const orders = new Map<string, { price: bigint; address: string }>();
+    const newOrder = async (orderId: string, price: bigint) => {
+      const { address } = await wallet.addresses.next({ accountId: bob.account.id, request });
+      orders.set(orderId, { price, address }); // save the order before showing the address
+      return { address, uri: await paymentUri(network, address, price, orderId) };
+    };
+
+    const order1 = await newOrder('order-1', parseZec('1'));
+    const order2 = await newOrder('order-2', parseZec('1'));
+    const order3 = await newOrder('order-3', parseZec('1'));
+    console.log(order1.uri);
+```
+
+Every call to `newOrder` asks Bob's account for a brand-new address. We reuse the `request` from the first-payment program, so the address can only receive into the Ironwood pool. Someone reading the chain will see that a transaction happened, but not Bob's address, the amount or the memo.
+
+Fresh addresses cost Bob nothing. They are all [diversified addresses](/docs/learn/keys-and-addresses#one-key-many-addresses) of the same account, so one viewing key finds payments to every one of them. On chain, nobody can tell that two of them belong to the same shop.
+
+The order of the two lines inside `newOrder` matters. zcash.js records the address as handed out before `next` returns, and we save it with the order before anyone sees it. A real shop would write that to its database. If the program crashed between showing the address and saving it, a customer could pay an address that no order owns.
+
+## Asking for the payment
+
+Alice's wallet needs to know where to pay, how much and what memo to attach. [ZIP 321](https://zips.z.cash/zip-0321) defines a `zcash:` URI that carries all three, usually shown as a QR code. Add Listing 3 below the imports, above `await withTestTHS`.
+
+```ts title="Listing 3"
+const MAX_ZATOSHIS = 21_000_000n * 100_000_000n;
+
+async function paymentUri(network: Network, address: string, zatoshis: bigint, memo: string) {
+  if (zatoshis <= 0n || zatoshis > MAX_ZATOSHIS) throw new Error('amount out of range');
+  const memoBytes = new TextEncoder().encode(memo);
+  if (memoBytes.length > 512) throw new Error('memo longer than 512 bytes');
+  const decoded = await addresses.decode({ network, address }); // throws for another network
+  if (!decoded.knownReceivers.includes('orchard')) throw new Error('not an Ironwood-capable address');
+  const whole = zatoshis / 100_000_000n;
+  const fraction = (zatoshis % 100_000_000n).toString().padStart(8, '0');
+  return `zcash:${address}?amount=${whole}.${fraction}&memo=${Buffer.from(memoBytes).toString('base64url')}`;
+}
+```
+
+Some of these checks come from ZIP 321 and some are our shop's own choices. From ZIP 321: the amount is written in ZEC with at most eight decimal places and can't exceed 21 million, so we build it from zatoshis and never touch a floating-point number. The memo travels as base64url without padding and can be at most 512 bytes once decoded. And a memo isn't allowed on a transparent address. Our own choices are that a price must be positive and that the address must have an Orchard-protocol receiver, so the payment lands in Ironwood. `addresses.decode` also rejects an address from another network.
+
+When Listing 2 runs, it prints a URI like this, with Bob's address in the middle:
+
+```text
+zcash:uregtest1…?amount=1.00000000&memo=b3JkZXItMQ
+```
+
+That last part is `order-1`, encoded. In a real checkout you'd show the URI as a QR code and also print the address and amount as text, because some customers will copy only the address. Keep that customer in mind. They are why the address, not the memo, is going to decide which order a payment belongs to.
+
+## Alice pays
+
+Alice scans the codes. Her wallet would read each URI for her; ours copies the values across. To give the shop something to think about, she pays each order differently, all in one transaction. Add Listing 4 after Listing 2.
+
+```ts title="Listing 4"
+    const payment = await wallet.propose({
+      accountId: alice.account.id,
+      payments: [
+        { to: order1.address, amount: parseZec('1'), memo: { text: 'order-1' } },
+        { to: order2.address, amount: parseZec('0.4') },
+        { to: order3.address, amount: parseZec('1.2'), memo: { text: 'order-3' } },
+      ],
+      idempotencyKey: 'alice-pays-orders-1-2-3',
+    });
+    await wallet.send({ proposal: payment });
+    await ths.produceBlock(3);
+    await sync();
+```
+
+Order 1 gets exactly the right amount with its memo. Order 2 gets only 0.4 ZEC and no memo at all, like a customer who copied just the address and typed the wrong amount. Order 3 gets 1.2 ZEC, which is too much. One transaction can pay several addresses, so this is still one propose and one send. We mine three blocks so the payment gets three confirmations, then sync so Bob's side of the wallet sees them.
+
+## Finding the payment
+
+Now we switch sides and become the shop. After a sync, Bob's wallet knows about every output it could decrypt. We want each one as a receipt: how much arrived, at which address, with which memo, and at what height. Add Listing 5 below Listing 3, above `await withTestTHS`.
+
+```ts title="Listing 5"
+interface Receipt {
+  key: string;              // `${txid}:${pool}:${outputIndex}`
+  value: bigint;
+  receiver: string | null;  // Ironwood receiver of the address paid, as hex
+  memo: Memo;
+  minedHeight: number | null;
+}
+
+async function receiverKey(network: Network, address: string, height: number) {
+  const decoded = await addresses.decode({ network, address });
+  const context = getConsensusContext({ network, targetHeight: height });
+  const selected = await addresses.selectReceiver({ address: decoded, pool: 'ironwood', context });
+  return Buffer.from(selected.bytes).toString('hex');
+}
+```
+
+A receipt's `key` names one output for life: the transaction ID, the pool and the output's position. Alice paid three orders in one transaction, so that's three outputs and three receipts, each with its own key.
+
+The `receiver` deserves a word. A unified address bundles several receivers, at most one of each receiver type. Orchard and Ironwood share one type, the Orchard-protocol receiver, and that's the one our addresses carry. To decide whether a payment went to order 1's address, we compare that receiver rather than the address string. `receiverKey` pulls that receiver out as hex, so two addresses compare equal exactly when they deliver to the same place.
+
+Next we read the receipts. Add Listing 6 below Listing 5.
+
+```ts title="Listing 6"
+async function readReceipts(wallet: WalletClient, accountId: AccountId) {
+  const receipts: Receipt[] = [];
+  let scannedHeight = 0;
+  let cursor: string | undefined;
+  do {
+    const page = await wallet.getHistory({ accountId, limit: 200, ...(cursor ? { cursor } : {}) });
+    if (page.scan.scanComplete !== true || page.scan.fullyScannedHeight === null) return null;
+    scannedHeight = page.scan.fullyScannedHeight;
+    for (const entry of page.items) {
+      if (entry.totalReceived === 0n) continue;
+      const tx = await wallet.getTransaction({ txid: entry.txid });
+      if (tx === null) return null;
+      for (const out of tx.outputs) {
+        if (out.pool !== 'ironwood' || !out.receivingAccountIds.includes(accountId)) continue;
+        if (out.isChange === true || out.sendingAccountIds.includes(accountId)) continue;
+        if (out.value === null) return null; // an unknown amount is not zero
+        const receiver = out.address === null ? null : await receiverKey(wallet.network, out.address, scannedHeight);
+        receipts.push({ key: `${out.txid}:${out.pool}:${out.outputIndex}`, value: out.value,
+          receiver, memo: out.memo, minedHeight: entry.minedHeight });
+      }
+    }
+    cursor = page.nextCursor ?? undefined;
+  } while (cursor);
+  return { receipts, scannedHeight };
+}
+```
+
+`readReceipts` walks Bob's history a page at a time. For every transaction that brought money in, it fetches the details and keeps the Ironwood outputs that Bob's account received, skipping change Bob sent to himself.
+
+Notice how often it gives up. If the wallet hasn't finished scanning, if a transaction it listed can't be read, or if an amount is unknown, it returns `null` instead of a shorter list. A missing receipt would look exactly like a payment that never happened, and that's the one mistake a shop can't afford. The caller simply tries again after the next sync.
+
+The address can be `null` too. zcash.js fills it in from its own record of the addresses it handed out, and leaves it empty when it has no record. An empty address tells us nothing, so the receipt gets no receiver at all.
+
+## Which order is it for?
+
+Now the central question. Add Listing 7 below Listing 6.
+
+```ts title="Listing 7"
+type Attribution =
+  | { kind: 'order'; orderId: string }
+  | { kind: 'review'; reason: 'no-receiver' | 'unknown-receiver' | 'memo-conflict' }
+  | { kind: 'wait' };
+
+function attribute(r: Receipt, orderByReceiver: ReadonlyMap<string, string>): Attribution {
+  if (r.receiver === null) return { kind: 'review', reason: 'no-receiver' };
+  const orderId = orderByReceiver.get(r.receiver);
+  if (orderId === undefined) return { kind: 'review', reason: 'unknown-receiver' };
+  if (r.memo.kind === 'unknown') return { kind: 'wait' };
+  if (r.memo.kind === 'empty' || (r.memo.kind === 'text' && r.memo.text === orderId)) return { kind: 'order', orderId };
+  return { kind: 'review', reason: 'memo-conflict' };
+}
+```
+
+The rule is that only the address paid can attach a receipt to an order. Anyone can type anything into a memo, so the memo is never allowed to move money to an order. It only gets to raise its hand when it disagrees.
+
+Let's walk through what that means for Alice. Her payment to order 1's address carries the memo `order-1`, and her payment to order 2's address has no memo at all. Both count for their orders. If she pays order 1's address but the memo says something else, the shop doesn't guess; the receipt goes to a person for review. If she pays an address no order owns, or the wallet can't say which address was paid, that goes to review too, whatever the memo says.
+
+There's one more case. Compact blocks carry no memos, so the wallet reads memos from the full transaction a little later. Until it has, the memo's kind is `unknown`, and `attribute` answers `wait`. That's a "not yet", not a decision. The same receipt will get a real answer on a later pass.
+
+## Is it safe to ship?
+
+Knowing the order isn't enough. A payment one block deep could still be undone by a [reorganization](/docs/learn/nodes-and-light-clients#who-knows-what) of the chain. So the shop waits until a payment is buried under enough blocks. Add Listing 8 below Listing 7.
+
+```ts title="Listing 8"
+type OrderState = 'unpaid' | 'seen' | 'underpaid' | 'paid' | 'overpaid';
+
+function orderState(receipts: readonly Receipt[], price: bigint, scannedHeight: number, depth: number) {
+  const accepted = receipts
+    .filter(r => r.minedHeight !== null && scannedHeight - r.minedHeight + 1 >= depth)
+    .reduce((sum, r) => sum + r.value, 0n);
+  let state: OrderState = 'paid';
+  if (receipts.length === 0) state = 'unpaid';
+  else if (accepted === 0n) state = 'seen';
+  else if (accepted < price) state = 'underpaid';
+  else if (accepted > price) state = 'overpaid';
+  return { state, accepted };
+}
+```
+
+`orderState` adds up every receipt for the order that is at least `depth` blocks deep. A payment mined in the newest block we've scanned has one confirmation, which is where the `+ 1` comes from. We measure from the height the wallet has scanned without gaps, not from the server's tip, because a block we haven't scanned can't tell us anything.
+
+Adding up all the receipts matters. Alice is allowed to split a payment across two transactions. If she pays too little, as she did for order 2, the shop can show her a new request for the remainder at the same address. If she pays too much, as for order 3, the difference is a refund, which the next chapter handles.
+
+The `depth` is a business decision, not a protocol rule. zcash.js treats a received note as spendable after three confirmations by default, while `pending.wait()` waits for one unless you pass a number, so always pass yours explicitly. Since NU7, a block arrives about every 25 seconds on average, so three confirmations take roughly a minute and a quarter. That figure comes from the target block spacing, not a measurement.
+
+## Putting it together
+
+Everything is in place. Add Listing 9 after Listing 4.
+
+```ts title="Listing 9"
+    const checkOrders = async () => {
+      const read = await readReceipts(wallet, bob.account.id);
+      if (read === null) return -1; // incomplete scan: decide nothing
+      const orderByReceiver = new Map<string, string>();
+      for (const [id, o] of orders) orderByReceiver.set(await receiverKey(network, o.address, read.scannedHeight), id);
+      const decided = read.receipts.map(r => ({ r, a: attribute(r, orderByReceiver) }));
+      for (const [id, o] of orders) {
+        const paid = decided.filter(({ a }) => a.kind === 'order' && a.orderId === id).map(({ r }) => r);
+        const { state, accepted } = orderState(paid, o.price, read.scannedHeight, 3);
+        console.log(id, state, formatZec(accepted));
+      }
+      for (const { r, a } of decided) if (a.kind === 'review') console.log('needs a person', r.key, a.reason);
+      return decided.filter(({ a }) => a.kind === 'wait').length;
+    };
+
+    for (let pass = 1; pass <= 2; pass++) {
+      const undecided = await checkOrders();
+      if (undecided === 0) break;
+      console.log('pass', pass, 'left', undecided === -1 ? 'an incomplete scan' : `${undecided} receipts waiting`);
+      await ths.produceBlock(1);
+      await sync();
+    }
+```
+
+`checkOrders` reads the receipts, builds a map from each order's receiver to its ID, attributes every receipt once, and asks each order for its state. Receipts that need a person are printed so someone can look at them. It returns how many receipts are still waiting for their memo, or `-1` if the scan was incomplete.
+
+A real shop runs this after every sync, forever. Our program can't wait forever, so it looks at most twice. If the first look leaves anything undecided, it mines one more block, syncs and looks again.
+
+Run it with `node shop.mts`. Once the wallet has read the memos, it prints:
+
+```text
+order-1 paid 1
+order-2 underpaid 0.4
+order-3 overpaid 1.2
+```
+
+Order 2 is underpaid even though Alice sent no memo: the address alone was enough to know which order the 0.4 ZEC was for. If a memo still hasn't been read after the second look, the program prints a `pass 2 left` line and that order shows a smaller amount. Then the program ends, and the test chain with it; a real shop would simply decide on its next pass.
+
+## What this shop doesn't handle yet
+
+Our shop gets the happy path right, and its rules are the same ones a real shop needs. But it keeps everything in memory and assumes nothing changes while it looks. It doesn't remember a decision once it's made, so a receipt sent to review has nowhere to wait for its reviewer. It doesn't notice when the wallet changes halfway through a read. It doesn't take back a payment that a reorganization removed, it could ship twice if it crashed at the wrong moment, and it has no way to refund an overpayment. It also runs the shop's watcher in the same wallet that holds spending keys.
+
+Each of those is a way to lose money, and each is fixed in [When shop payments go wrong](/docs/build/shop-failures).
+
+<Accordions>
+<Accordion title="The whole program">
+
+```ts title="shop.mts"
+import {
+  addresses, blockHash, createWalletClient, defineNetwork, encodeNetworkParameters, formatZec,
+  getConsensusContext, parseZec,
+} from '@zcashlabs/zcash.js';
+import type { AccountId, MemorySigner, Memo, Network, SignerBinding, WalletClient } from '@zcashlabs/zcash.js';
+import { withTestTHS } from '@zcashlabs/zcash.js/testing';
+
+const MAX_ZATOSHIS = 21_000_000n * 100_000_000n;
+
+async function paymentUri(network: Network, address: string, zatoshis: bigint, memo: string) {
+  if (zatoshis <= 0n || zatoshis > MAX_ZATOSHIS) throw new Error('amount out of range');
+  const memoBytes = new TextEncoder().encode(memo);
+  if (memoBytes.length > 512) throw new Error('memo longer than 512 bytes');
+  const decoded = await addresses.decode({ network, address }); // throws for another network
+  if (!decoded.knownReceivers.includes('orchard')) throw new Error('not an Ironwood-capable address');
+  const whole = zatoshis / 100_000_000n;
+  const fraction = (zatoshis % 100_000_000n).toString().padStart(8, '0');
+  return `zcash:${address}?amount=${whole}.${fraction}&memo=${Buffer.from(memoBytes).toString('base64url')}`;
+}
+
+interface Receipt {
+  key: string;              // `${txid}:${pool}:${outputIndex}`
+  value: bigint;
+  receiver: string | null;  // Ironwood receiver of the address paid, as hex
+  memo: Memo;
+  minedHeight: number | null;
+}
+
+async function receiverKey(network: Network, address: string, height: number) {
+  const decoded = await addresses.decode({ network, address });
+  const context = getConsensusContext({ network, targetHeight: height });
+  const selected = await addresses.selectReceiver({ address: decoded, pool: 'ironwood', context });
+  return Buffer.from(selected.bytes).toString('hex');
+}
+
+async function readReceipts(wallet: WalletClient, accountId: AccountId) {
+  const receipts: Receipt[] = [];
+  let scannedHeight = 0;
+  let cursor: string | undefined;
+  do {
+    const page = await wallet.getHistory({ accountId, limit: 200, ...(cursor ? { cursor } : {}) });
+    if (page.scan.scanComplete !== true || page.scan.fullyScannedHeight === null) return null;
+    scannedHeight = page.scan.fullyScannedHeight;
+    for (const entry of page.items) {
+      if (entry.totalReceived === 0n) continue;
+      const tx = await wallet.getTransaction({ txid: entry.txid });
+      if (tx === null) return null;
+      for (const out of tx.outputs) {
+        if (out.pool !== 'ironwood' || !out.receivingAccountIds.includes(accountId)) continue;
+        if (out.isChange === true || out.sendingAccountIds.includes(accountId)) continue;
+        if (out.value === null) return null; // an unknown amount is not zero
+        const receiver = out.address === null ? null : await receiverKey(wallet.network, out.address, scannedHeight);
+        receipts.push({ key: `${out.txid}:${out.pool}:${out.outputIndex}`, value: out.value,
+          receiver, memo: out.memo, minedHeight: entry.minedHeight });
+      }
+    }
+    cursor = page.nextCursor ?? undefined;
+  } while (cursor);
+  return { receipts, scannedHeight };
+}
+
+type Attribution =
+  | { kind: 'order'; orderId: string }
+  | { kind: 'review'; reason: 'no-receiver' | 'unknown-receiver' | 'memo-conflict' }
+  | { kind: 'wait' };
+
+function attribute(r: Receipt, orderByReceiver: ReadonlyMap<string, string>): Attribution {
+  if (r.receiver === null) return { kind: 'review', reason: 'no-receiver' };
+  const orderId = orderByReceiver.get(r.receiver);
+  if (orderId === undefined) return { kind: 'review', reason: 'unknown-receiver' };
+  if (r.memo.kind === 'unknown') return { kind: 'wait' };
+  if (r.memo.kind === 'empty' || (r.memo.kind === 'text' && r.memo.text === orderId)) return { kind: 'order', orderId };
+  return { kind: 'review', reason: 'memo-conflict' };
+}
+
+type OrderState = 'unpaid' | 'seen' | 'underpaid' | 'paid' | 'overpaid';
+
+function orderState(receipts: readonly Receipt[], price: bigint, scannedHeight: number, depth: number) {
+  const accepted = receipts
+    .filter(r => r.minedHeight !== null && scannedHeight - r.minedHeight + 1 >= depth)
+    .reduce((sum, r) => sum + r.value, 0n);
+  let state: OrderState = 'paid';
+  if (receipts.length === 0) state = 'unpaid';
+  else if (accepted === 0n) state = 'seen';
+  else if (accepted < price) state = 'underpaid';
+  else if (accepted > price) state = 'overpaid';
+  return { state, accepted };
+}
+
+await withTestTHS(async ths => {
+  const config = ths.config();
+  const network = await defineNetwork({
+    identity: config.instance,
+    genesisHash: blockHash(config.genesisHash),
+    ...encodeNetworkParameters({
+      encoding: 'regtest',
+      Overwinter: 1, Sapling: 1, Blossom: 1, Heartwood: 1, Canopy: 1,
+      Nu5: 1, Nu6: 1, Nu6_1: 1, Nu6_2: 1, Nu6_3: 1, Nu7: 1,
+    }),
+  });
+
+  const wallet = await createWalletClient(config.lightwalletd, {
+    network, storage: { kind: 'memory' }, transportOptions: { timeoutMs: 15_000 },
+  });
+  let signer: MemorySigner | undefined;
+  let binding: SignerBinding | undefined;
+  const sync = async () => {
+    const status = await wallet.sync();
+    if (!status.targetReached) throw new Error('Sync stopped before the tip');
+  };
+
+  // Public BIP39 test phrases. Never use them outside a test chain.
+  const ALICE_PHRASE = 'abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about';
+  const BOB_PHRASE = 'legal winner thank year wave sausage worth useful legal winner thank yellow';
+  const bytes = (phrase: string) => new TextEncoder().encode(phrase);
+
+  try {
+    await sync();
+    const alice = await wallet.accounts.create({ mnemonic: bytes(ALICE_PHRASE), name: 'Alice' });
+    const bob = await wallet.accounts.create({ mnemonic: bytes(BOB_PHRASE), name: 'Bob' });
+    signer = alice.signer;
+    binding = await wallet.accounts.attachSigner({ accountId: alice.account.id, signer });
+    if (binding.state !== 'ready') throw new Error('Alice cannot sign yet');
+    await bob.signer.dispose();
+
+    const request = { format: 'unified', transparent: 'omit', sapling: 'omit', ironwood: 'require' } as const;
+    const aliceAddress = await wallet.addresses.next({ accountId: alice.account.id, request });
+    const bobAddress = await wallet.addresses.next({ accountId: bob.account.id, request });
+
+    const funding = await ths.fundAddress(aliceAddress.address, parseZec('3'));
+    console.log('funding txid', funding.txid);
+    await ths.produceBlock(4);
+    await sync();
+    const before = await wallet.getBalance({ accountId: alice.account.id });
+    console.log('Alice spendable', formatZec(before.amounts?.ironwood.spendable ?? 0n));
+
+    const orders = new Map<string, { price: bigint; address: string }>();
+    const newOrder = async (orderId: string, price: bigint) => {
+      const { address } = await wallet.addresses.next({ accountId: bob.account.id, request });
+      orders.set(orderId, { price, address }); // save the order before showing the address
+      return { address, uri: await paymentUri(network, address, price, orderId) };
+    };
+
+    const order1 = await newOrder('order-1', parseZec('1'));
+    const order2 = await newOrder('order-2', parseZec('1'));
+    const order3 = await newOrder('order-3', parseZec('1'));
+    console.log(order1.uri);
+
+    const payment = await wallet.propose({
+      accountId: alice.account.id,
+      payments: [
+        { to: order1.address, amount: parseZec('1'), memo: { text: 'order-1' } },
+        { to: order2.address, amount: parseZec('0.4') },
+        { to: order3.address, amount: parseZec('1.2'), memo: { text: 'order-3' } },
+      ],
+      idempotencyKey: 'alice-pays-orders-1-2-3',
+    });
+    await wallet.send({ proposal: payment });
+    await ths.produceBlock(3);
+    await sync();
+
+    const checkOrders = async () => {
+      const read = await readReceipts(wallet, bob.account.id);
+      if (read === null) return -1; // incomplete scan: decide nothing
+      const orderByReceiver = new Map<string, string>();
+      for (const [id, o] of orders) orderByReceiver.set(await receiverKey(network, o.address, read.scannedHeight), id);
+      const decided = read.receipts.map(r => ({ r, a: attribute(r, orderByReceiver) }));
+      for (const [id, o] of orders) {
+        const paid = decided.filter(({ a }) => a.kind === 'order' && a.orderId === id).map(({ r }) => r);
+        const { state, accepted } = orderState(paid, o.price, read.scannedHeight, 3);
+        console.log(id, state, formatZec(accepted));
+      }
+      for (const { r, a } of decided) if (a.kind === 'review') console.log('needs a person', r.key, a.reason);
+      return decided.filter(({ a }) => a.kind === 'wait').length;
+    };
+
+    for (let pass = 1; pass <= 2; pass++) {
+      const undecided = await checkOrders();
+      if (undecided === 0) break;
+      console.log('pass', pass, 'left', undecided === -1 ? 'an incomplete scan' : `${undecided} receipts waiting`);
+      await ths.produceBlock(1);
+      await sync();
+    }
+  } finally {
+    try { await binding?.dispose(); }
+    finally {
+      try { await wallet.close(); }
+      finally { await signer?.dispose(); }
+    }
+  }
+});
+```
+
+The `bobAddress` line is left over from the first-payment program. The shop doesn't use it.
+
+</Accordion>
+<Accordion title="Going further: paying your URI from the THS wallet">
+
+You can also play the customer with a Thus Spoke Zakura development account; see [fund and send](/docs/tools/thus-spoke-zakura/how-an-instance-works#what-happened-when-alice-paid-bob). The THS wallet pays the chain you started with `ths start`, so this only works when your shop watches that same chain, not the fresh one `withTestTHS` creates. "Using a chain you started yourself" in [the first-payment chapter](/docs/build/first-payment) shows how to point the program at it.
+
+Make two fresh 1 ZEC orders, then pay one through its URI and the other by address alone:
+
+```bash
+ths wallet send --from 1 --uri "$URI_A"                         # order A: with the memo
+ths wallet send --from 1 --to-address "$ADDRESS_B" --amount 1   # order B: address only, no memo
+```
+
+Both orders should end up `paid`. The second is the customer who copied only the address. THS accepts a narrower set of URIs than ZIP 321 allows: Regtest addresses, and only text memos for Ironwood. A successful THS payment shows that your URI works there, not that every wallet will accept it.
+
+</Accordion>
+<Accordion title="Going further: what your shop reveals">
+
+To the chain, an Ironwood payment shows that a transaction happened, its fee, its number of Actions and when it was mined, but not who paid whom or how much. A transparent receiver would make payments to it public, which is why our request leaves it out.
+
+Anyone with the shop's viewing key sees every payment it ever received, with memos, past and future. A full viewing key also shows its spends. See the [privacy model](/docs/learn/privacy-model#a-holder-of-a-viewing-key). So keep personal data out of memos.
+
+The lightwalletd operator learns when the wallet syncs and which full transactions it fetches to read memos. Running your own removes that observer; see [Run a node](/docs/build/run-a-node).
+
+Customers each see one address. Two customers comparing addresses can't tell they paid the same shop.
+
+</Accordion>
+</Accordions>
+
+<Callout title="What we've checked">
+  This program typechecks against zcash.js 1.0.0-rc.1. It hasn't been run end to end here, because that needs Thus Spoke Zakura's native runtime. The printed values follow from the code and the confirmation rule.
+</Callout>
+
+## Summary
+
+A shop can't read a reference off a shielded payment, so it plants one: a fresh address for every order, saved before it's shown. The address decides which order a payment belongs to, even without a memo. The memo only cross-checks it, and anything the rule can't place goes to a person. An order counts as paid only when enough of its receipts are buried deep enough, measured from a complete scan.
+
+Next, we'll make this shop survive crashes, reorganizations and refunds: [When shop payments go wrong](/docs/build/shop-failures).
+
+<Accordions>
+<Accordion title="Sources">
+- `addresses.next` records exposure before returning: zcash.js `docs/api/receive-addresses.md`.
+- Payment URIs, amount, memo and transparent-address rules: [ZIP 321](https://zips.z.cash/zip-0321).
+- Output fields, `address`, `addressSource` and `memo`: zcash.js 1.0.0-rc.1 `dist/src/types.d.ts`.
+- Spendability default of three and `wait` default of one: zcash.js `docs/api/sync.md`, `dist/src/wallet.js`, `dist/src/wallet/payments.js`.
+- THS URI support: Thus Spoke Zakura `book/cli.md`.
+</Accordion>
+</Accordions>

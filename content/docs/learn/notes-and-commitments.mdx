@@ -1,0 +1,58 @@
+---
+title: Notes and commitments
+description: "How a shielded pool records value it cannot show: notes, commitments, and the commitment tree."
+---
+
+In a transparent pool, anyone can check that a coin exists and hasn't been spent, because the set of unspent outputs is public. A shielded pool has to answer the same two questions without showing which coin is involved. Does Alice's 3 ZEC note exist? Has it been spent?
+
+In this chapter we'll answer the first question: what a note is, what the chain records when one is created, and how Alice can later prove her note exists without pointing at it. The second question gets the next chapter.
+
+## A note is a private record of value
+
+A note is a single piece of value held in a shielded pool. You can think of it as holding three things: the receiver it was sent to, the amount, and some randomness that makes the note unique and helps hide its contents.
+
+The note itself never appears on the chain. When a transaction creates a note, it publishes two other things instead. The first is a note commitment, a value that's tied to the note's exact contents but reveals nothing about them. The second is an encrypted copy of the note, which also carries a memo.
+
+<NoteAnatomy />
+
+A commitment works a bit like a sealed envelope. Everyone can see it, nobody can swap the letter inside without it showing, and nobody can read the letter. The encrypted copy is how the money reaches its owner. Bob's wallet decrypts it with his incoming viewing key. Alice's wallet can usually decrypt it too, with her outgoing viewing key, so it can show her what she sent, although a sender can choose to make an output unrecoverable this way. We'll meet both keys properly in [Keys and addresses](/docs/learn/keys-and-addresses).
+
+## How a transfer is packaged
+
+Each shielded pool packages its spends and outputs in its own way. Orchard and Ironwood use the Action: one description that spends at most one note and creates at most one note. Alice's payment creates two notes, one for Bob and one for her change, so it will need two Actions. We'll come back to what goes in the second Action's spend side in the next chapter.
+
+## Commitments go into a tree
+
+Each new note commitment is added to its pool's note commitment tree. This is a Merkle tree of fixed depth, a tree of hashes where each parent is the hash of its two children, so the single hash at the top depends on every leaf below it. Leaves are only ever added. Each shielded pool has its own tree, and Ironwood's is separate from Orchard's, with the same capacity.
+
+The hash at the top is the tree's root, and it changes every time a leaf is added. The root as it stood at a particular past block is called an anchor. To spend a note, a transaction names one anchor and proves that the note's commitment is one of the leaves under it, without saying which leaf.
+
+To build that proof, a wallet needs the note's witness: the sibling hashes along the path from the note's leaf up to the anchor. In the tree below, nothing on the chain says that `cm₃` belongs to Alice. Her wallet knows it, and it keeps the two highlighted hashes so it can prove `cm₃` is under the anchor.
+
+<CommitmentTree />
+
+Alice keeps the two highlighted hashes. They let her prove that her leaf belongs under this root. But new commitments keep arriving, each giving the tree a new root, and to prove against a newer one, her wallet has to update the path. Keeping witnesses current for each unspent note is a large part of what a wallet's sync does. It's also why a wallet can sometimes show a balance before it can spend it: it has found the note, but hasn't finished updating the witness.
+
+<Accordions>
+<Accordion title="Going further: Sapling and Sprout transfers">
+Sapling doesn't use Actions. It has one Spend description for each note spent and one Output description for each note created. Sprout used JoinSplits, each with up to two inputs and two outputs.
+</Accordion>
+<Accordion title="Going further: reorgs and separate trees">
+If the chain reorganizes and recent blocks are replaced, the commitments in those blocks disappear from the tree. A wallet has to roll its notes and witnesses back to a block both chains share and scan again. And because pools don't share trees, an Orchard note can't be spent under an Ironwood anchor. Moving value between them is a pool crossing, with the visibility we saw in [Value pools](/docs/learn/value-pools#the-turnstile).
+</Accordion>
+</Accordions>
+
+## Summary
+
+A note is a private record of value. When it's created, the chain records only a commitment and an encrypted copy. The commitment goes into the pool's tree, and the note's owner can prove it's in the tree, under a recent anchor, without saying which leaf it is. That proof needs a witness, and keeping witnesses current is why wallets sync.
+
+Compare a transparent coin: anyone can see it in a public set. A note exists because its owner can prove it, and only the right keys can read it. So a wallet has to scan for its own notes, and a server can't list them without being given a key.
+
+So Alice can now prove that `cm₃` is in the tree. But the tree only grows, and her note will still be in it tomorrow. Next, we'll see what stops her spending it twice: [Nullifiers](/docs/learn/nullifiers).
+
+<Accordions>
+<Accordion title="Sources">
+- Notes, note commitments, the commitment tree and anchors: the [Zcash Protocol Specification](https://zips.z.cash/protocol/protocol.pdf).
+- Ironwood's separate commitment tree: [ZIP 229](https://zips.z.cash/zip-0229).
+</Accordion>
+</Accordions>

@@ -1,0 +1,131 @@
+---
+title: Set up a local chain
+description: Run a private Zcash chain with Zakura, lightwalletd and funded test accounts on your own machine, using Thus Spoke Zakura.
+---
+
+Before we write any code, we need somewhere safe to run it. Mainnet is out: every test would cost real money and wait for real blocks. Testnet is free, but we'd share it with everyone, wait for its blocks and depend on someone else's faucet.
+
+What we want is a chain of our own. Zcash calls this kind of private chain Regtest. Only our machine runs it, we mine a block whenever we like, the coins are worthless, and we can even rewrite recent history to see how our code copes. [Thus Spoke Zakura](/docs/tools/thus-spoke-zakura), THS for short, sets one up with a single command. Let's do that now.
+
+<Callout type="warn" title="Regtest only">
+  THS test coins have no value, and its development keys are public. Never send real funds to an address generated in this environment.
+</Callout>
+
+## Installing
+
+On macOS 12 or later, or on Linux with glibc 2.35 or later, on Intel or ARM, install the `ths` launcher and its native runtime:
+
+```bash
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/zcashlabs/thus-spoke-zakura/main/install.sh | sh
+```
+
+It needs no Docker or Python. If you'd rather use Docker, set `THS_INSTALL_RUNTIME=docker` on the installer and add `--docker` to `ths start`.
+
+## Starting a chain
+
+```bash
+ths start
+```
+
+Startup can take a few minutes while THS mines the first blocks and funds its wallet. When it prints `default is ready`, it opens a dashboard in your browser. Keep this terminal open, because the chain lives only as long as this process does.
+
+<LocalStack />
+
+The picture shows what just started. There's a [Zakura](/docs/learn/nodes-and-light-clients#full-nodes) node holding the chain, a lightwalletd server in front of it for wallets, and a dashboard with five development accounts. Everything listens on `127.0.0.1`.
+
+Every network upgrade through NU6.3 is active from height 1, so the Ironwood pool exists from the very first block. NU7 is active from height 1 too, unless you pick a later height with `--nu7-height`. [Go to production](/docs/build/production#test-across-an-upgrade-boundary) uses that to test what happens when an upgrade arrives.
+
+## Finding the endpoints
+
+Our code needs to know where each service is listening. In a second terminal, ask:
+
+```bash
+ths endpoints --json
+```
+
+```json
+{
+  "dashboard": "http://127.0.0.1:32805",
+  "rpc": "http://127.0.0.1:18232",
+  "lightwalletd": "http://127.0.0.1:9067",
+  "p2p": "127.0.0.1:18233",
+  "network": "regtest",
+  "tls": false
+}
+```
+
+The dashboard and its HTTP API show the development accounts, their balances and an explorer. Zakura's JSON-RPC answers questions about the chain: its tip, blocks, raw transactions and mempool. lightwalletd is what wallets talk to, for syncing and for sending, over plaintext gRPC. The P2P port is for connecting another node.
+
+Those are the default ports, but don't hard-code them. A second instance started with `ths start --port-offset <N>` moves all four by `N`, a multiple of 10, so it can run beside the first. Read them from `ths endpoints` every time. If you'd like them in your shell as `THS_API_URL`, `THS_ZAKURA_RPC_URL`, `THS_LIGHTWALLETD_URL` and friends, run `eval "$(ths endpoints --env)"`.
+
+`network` is always `"regtest"` and `tls` is always `false`, so configure your clients for plaintext here, and for TLS everywhere else. It's worth having your code check `network === "regtest"` before it writes anything, so a misconfigured test can never touch a real chain.
+
+## A first payment from the command line
+
+Let's check that it all works:
+
+```bash
+ths rpc getblockcount
+ths wallet send --from 1 --to 2 --amount 1
+```
+
+The first command asks Zakura for its height. The second moves 1 ZEC from development Account 1, which starts with 5 Ironwood ZEC, to Account 2. By default, each payment mines its own confirming block. Open Wallet in the dashboard and you'll see both balances change.
+
+## Controlling the chain
+
+Mining a block for every payment is convenient, but some tests need to watch confirmations arrive one at a time. For those, start a second, separately named instance in manual mining mode, in a new terminal:
+
+```bash
+ths --name manual start --no-auto-mine --port-offset 10
+```
+
+Leave it running, and in a third terminal:
+
+```bash
+ths --name manual endpoints --json
+ths --name manual mine 1
+```
+
+Every command takes `--name manual` so that it reaches this instance and not the default one. If you don't need both, stop the default instance first; just keep using `--name manual` for everything that follows, because a command without it looks for the default instance.
+
+To fund an address your own app generated, outside the five development accounts, use the faucet. It pays any Regtest unified or transparent address, up to 5 ZEC per request:
+
+```bash
+ths --name manual faucet "$ADDRESS" --amount 2.5
+ths --name manual mine 4
+```
+
+And to see what your code does when the chain changes under it:
+
+```bash
+ths --name manual reorg --depth 3      # replace the last 3 blocks with new ones
+ths --name manual rollback --depth 3   # remove the last 3 blocks
+```
+
+Try the reorganization with `ths --name manual rpc getbestblockhash` before and after. The height stays the same, but the hash changes.
+
+A reorganization keeps the height but changes the block hashes, as you just saw, so a wallet notices on its next sync and rescans; see [Nodes and light clients](/docs/learn/nodes-and-light-clients#who-knows-what). A rollback is different. A lower tip looks just like a server that's lagging, so zcash.js doesn't rewind on its own. Tell it explicitly with `wallet.rewind({ height })` at the new tip, then sync, as described in [sync](/docs/tools/zcashjs/sync). Without `--keep-txs`, THS doesn't try to put the replaced blocks' transactions back, though the node may still mine them later from its mempool.
+
+Make reorganizations part of your tests now, rather than something you meet for the first time on Mainnet.
+
+## Using it from tests
+
+For automated tests in Node, [`@zcashlabs/zcash.js/testing`](/docs/tools/zcashjs/testing) starts a fresh, manually mined THS instance for each test and removes it afterwards, even when the test fails. It calls the native `ths` launcher on your `PATH` and doesn't support Docker. The next chapter uses it.
+
+## Stopping
+
+Press Ctrl+C in the terminal running `ths start`. THS deletes that instance's processes, chain, keys and wallet data. If cleanup fails, it keeps recovery files and tells you; see the [THS docs](/docs/tools/thus-spoke-zakura).
+
+## Summary
+
+We now have a private chain with a node, a lightwalletd and funded accounts, all on `127.0.0.1`. We read its ports from `ths endpoints` rather than guessing them, we can mine blocks by hand, and we can rewrite recent history on purpose. That's everything we need to write a wallet without risking a single real zatoshi.
+
+Next, let's use it: [Your first shielded payment](/docs/build/first-payment).
+
+<Accordions>
+<Accordion title="Sources">
+- Install, ports, `endpoints`, `--port-offset`, `--nu7-height`, faucet limits, `reorg`, `rollback` and `--keep-txs`: Thus Spoke Zakura `README.md` and `book/cli.md`.
+- Explicit rewind after a rollback: zcash.js `docs/api/sync.md`.
+- The test helper: zcash.js `docs/api/testing.md`.
+</Accordion>
+</Accordions>

@@ -1,0 +1,16 @@
+{
+  "title": "zcash.js",
+  "pages": [
+    "index",
+    "getting-started",
+    "chain-queries",
+    "open-wallet",
+    "sync",
+    "send-and-shield",
+    "operations-and-errors",
+    "testing",
+    "signing-and-pczt",
+    "shipping",
+    "api-reference"
+  ]
+}

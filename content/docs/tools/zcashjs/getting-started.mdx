@@ -1,0 +1,202 @@
+---
+title: Getting started
+description: Install zcash.js, ask a public testnet server for the chain tip, and meet the network, amount and identifier types that every later chapter uses.
+---
+
+Before we hold any keys, let's make sure we can talk to the chain at all. In this chapter we'll install zcash.js, ask a public testnet server for its latest block, and look at what happened along the way. Then we'll meet three small things the rest of the book relies on: networks, amounts and identifiers.
+
+## Installing
+
+Make a new folder and install the package:
+
+```sh
+mkdir zcash-first && cd zcash-first
+npm init -y
+npm pkg set type=module
+npm install @zcashlabs/zcash.js@1.0.0-rc.1
+```
+
+We pin the exact version so your setup matches these pages. That's `1.0.0-rc.1`, the release candidate on npm's `next` tag. A plain `npm install @zcashlabs/zcash.js` would give you `latest`, which is the much older 0.1.3.
+
+The download is about 80 MB, because the package carries everything it needs: TypeScript types, the wallet engine compiled to WebAssembly, its workers, and the proving parameters for the Sapling pool. Nothing is downloaded after install, and there's no Rust toolchain to set up.
+
+You'll need a recent Node. rc.1 asks for Node 22.23.4 or later on the 22 line, 24.22.1 or later on the 24 line, or 26.12.1 and up. Those are the first releases on each line with a fix for a Brotli security flaw. If you use TypeScript in Node, stick with ES modules: `"type": "module"` in `package.json`, which the commands above set, and `"module": "NodeNext"` in `tsconfig.json`.
+
+## Asking for the tip
+
+Our first program asks a public testnet lightwalletd for the newest block it knows about. There are no keys and no funds involved. Save Listing 1 as `index.ts`.
+
+```ts title="Listing 1: index.ts"
+import { createLightClient } from '@zcashlabs/zcash.js';
+
+async function main() {
+  const light = await createLightClient('https://testnet.zec.rocks:443', {
+    network: 'testnet',
+  });
+
+  const tip = await light.getTip();
+  console.log(tip.height, tip.hash);
+  console.log(await light.getServerInfo());
+}
+
+main().catch(console.error);
+```
+
+Run it with `node index.ts`. Node 24.22.1 runs the TypeScript file directly; on other versions, compile it with `tsc` first. When we ran it, it printed:
+
+```text
+4717676 0006485b2fa6bdfde64bf5bfcd0bee0a6ad2cd16665cff09b96cfb07c7231630
+{
+  networkIdentity: 'zcash-testnet',
+  vendor: 'ECC LightWalletD',
+  version: 'v0.6.3',
+  protocolRevision: 'v0.6.0',
+  sourceId: 'lightwallet',
+  observedAt: '2026-12-09T08:38:51.446Z'
+}
+```
+
+Your height and hash will be different, because the chain has moved on. The hash is in display order, the same order a block explorer shows.
+
+We wrapped everything in a `main` function rather than using `await` at the top level. That's a habit worth keeping, because React Native's toolchain doesn't support top-level `await`. The endpoint itself is Node-only, though. A browser or a React Native app needs a server that speaks a different protocol, which we'll come back to in [Shipping a wallet](/docs/tools/zcashjs/shipping).
+
+## What happened
+
+Our program was only a few lines, but zcash.js did more than those lines suggest.
+
+First, it checked that the server is on the chain we asked for. `network: 'testnet'` picks a built-in description of testnet, and on the first call the light client compares the server against it. If we'd pointed it at a mainnet server, `getTip` would have failed rather than quietly reading the wrong chain.
+
+That check works in both directions, and it's why you should always pass `network`. Every factory in zcash.js defaults to mainnet. If we'd left the option out, our program would have expected mainnet and refused the testnet server.
+
+Second, nothing connected until we asked for something. Creating the client is cheap; the connection and the network check happen on the first call. And third, the client applied sensible limits we didn't write: a 30-second deadline for each request, two attempts for a read, and a 4 MiB cap on any response.
+
+## Networks
+
+Our first program already picked a network when it said `network: 'testnet'`. That turned into a `Network` value, which every client and every wallet carries, and which zcash.js makes for you; you never build one by hand or with a type cast. Listing 2 prints the one our light client is holding.
+
+```ts title="Listing 2: network.ts"
+import { createLightClient } from '@zcashlabs/zcash.js';
+
+async function main() {
+  const light = await createLightClient('https://testnet.zec.rocks:443', {
+    network: 'testnet',
+  });
+  console.log(light.network);
+}
+
+main().catch(console.error);
+```
+
+```text
+{
+  identity: 'zcash-testnet',
+  genesisHash: '05a60a92d99d85997cce3b87616c089f6124d7342af37106edc76126334a2c38'
+}
+```
+
+What prints is only the outside of the value. Inside, the preset also knows the height at which every [network upgrade](/docs/learn/network-upgrades) activated, through NU7, which arrives at height 3,543,405 on mainnet and 4,465,026 on testnet. These presets are fixed in the release. zcash.js never downloads them or works them out from a server, so supporting a future upgrade takes a new SDK release.
+
+This is the value the client checks every server against, and the one you'll hand to a wallet later. `defineNetwork('testnet')` makes the same value directly, and for a private chain, `defineNetwork` is how you describe it yourself, as the first "Going further" section below shows.
+
+## Amounts
+
+Money in zcash.js is always a `bigint` count of zatoshis, and one ZEC is 100,000,000 zatoshis. Never multiply a JavaScript number by 100,000,000 to get there. Floating-point rounding can quietly change an amount, and with money that's a real bug. Listing 3 does Alice's arithmetic the safe way.
+
+```ts title="Listing 3: amounts.ts"
+import { formatZec, parseZec } from '@zcashlabs/zcash.js';
+
+const toBob = parseZec('1');
+const fee = parseZec('0.0001');
+const change = parseZec('3') - toBob - fee;
+
+console.log(toBob, fee, change);
+console.log(formatZec(change));
+```
+
+```text
+100000000n 10000n 199990000n
+1.9999
+```
+
+These are the numbers from Alice's payment in [Transactions](/docs/learn/transactions): 1 ZEC to Bob, a 0.0001 ZEC fee, and 1.9999 ZEC of change from her 3 ZEC note. Keep a user's input as a string until `parseZec` has checked it. And remember that `JSON.stringify` can't serialize a `bigint`, so turn amounts into decimal strings yourself before sending them to your own backend.
+
+## Identifiers
+
+The last piece is identifiers. zcash.js has small checked constructors that turn strings and numbers into typed values, and each one throws if the input is wrong.
+
+```ts title="Listing 4: identifiers.ts"
+import { accountIndex, blockHash, diversifierIndex, txId } from '@zcashlabs/zcash.js';
+
+export function identifiers(transactionHex: string, blockHex: string) {
+  return {
+    transaction: txId(transactionHex),
+    block: blockHash(blockHex),
+    account: accountIndex(0),
+    addressIndex: diversifierIndex(0n),
+  };
+}
+```
+
+`txId` and `blockHash` take hex in display order. `accountIndex` is a derivation index, the number that picks one account out of a recovery phrase. It isn't the ID the wallet's database gives an account; those come from the wallet itself, as we'll see. `diversifierIndex` picks one address out of an account, which is why it's a `bigint`.
+
+Pools have names too. The ones you can ask zcash.js to use are `transparent`, `sapling` and `ironwood`. You may see `orchard` when you look inside an address, but it isn't a pool you can choose. [Value pools](/docs/learn/value-pools) explains why.
+
+<Accordions>
+<Accordion title="Going further: a network you describe yourself">
+
+A private chain, such as a local Regtest node, isn't built in, so you describe it: its first block and the height of every upgrade. `readGenesisHash` reads that first block's hash from a JSON-RPC node before any network exists.
+
+```ts title="regtest-network.ts"
+import {
+  createPublicClient, defineNetwork, encodeNetworkParameters, httpTransport, readGenesisHash,
+} from '@zcashlabs/zcash.js';
+
+export async function connectRegtest(rpcUrl: string) {
+  const transport = httpTransport(rpcUrl, {
+    sourceId: 'local-regtest', timeoutMs: 15_000,
+    readRetry: { attempts: 2, delayMs: 100 }, maxResponseBytes: 4 * 1024 * 1024,
+  });
+  const genesisHash = await readGenesisHash(transport);
+  const network = await defineNetwork({
+    identity: 'local-regtest', genesisHash,
+    ...encodeNetworkParameters({
+      encoding: 'regtest',
+      Overwinter: 1, Sapling: 1, Blossom: 1, Heartwood: 1, Canopy: 1,
+      Nu5: 1, Nu6: 1, Nu6_1: 1, Nu6_2: 1, Nu6_3: 1, Nu7: 1,
+    }),
+  });
+  const client = createPublicClient({
+    network, transport,
+    observation: { pollIntervalMs: 1_000, maxBufferedUpdates: 16 },
+  });
+  return { network, client, tip: await client.getTip() };
+}
+```
+
+These heights assume a node with every upgrade active from block 1. Use your node's real schedule; the encoder doesn't guess. The `identity` is only a label. Reading the genesis hash from a node doesn't prove the node is honest, so for a chain you already know, write the hash into your configuration instead.
+
+A wallet database remembers the exact network it was created with. Opening it under a different definition, even one that only adds `Nu7`, fails with `NETWORK_MISMATCH`.
+
+</Accordion>
+<Accordion title="Going further: what changes in rc.2">
+
+The unpublished rc.2 on the repository's main branch changes the install in two ways. Its `engines` field relaxes to Node 22.3.0 or later, and older Node versions print a `ZCASHJS_NODE_SECURITY` warning instead of being refused. And the Sapling proving parameters, about 51 MB, leave the package. A wallet downloads them the first time a Sapling proof needs them, or reads them from a separate `@zcashlabs/zcash.js-sapling-params` package. [A wallet and an account](/docs/tools/zcashjs/open-wallet#proving-parameters) has the details.
+
+</Accordion>
+</Accordions>
+
+## Summary
+
+We installed one pinned package and made a real request to testnet. zcash.js checked the server's network for us, which is why we always say which network we mean. We also met the three small types that everything else builds on: a `Network` value the SDK makes, amounts as exact `bigint` zatoshis, and checked identifiers.
+
+Next: [Reading the chain](/docs/tools/zcashjs/chain-queries) does more with the public and light clients before we open a wallet.
+
+<Accordions>
+<Accordion title="Sources">
+- Install, Node `engines` range and package contents: zcash.js `docs/api/installation.md` and the rc.1 `package.json`.
+- Listing 1 output: run on Node 24.22.1 with `1.0.0-rc.1` from an empty folder, December 2026. Listings 2 and 3 output: run the same way.
+- Network presets, NU7 heights and `NETWORK_MISMATCH`: `docs/api/networks-amounts.md`, `src/network-presets.ts`.
+- Light-client defaults and handshake: `docs/api/light-client.md`.
+- rc.2 changes: repository `CHANGELOG.md`.
+</Accordion>
+</Accordions>

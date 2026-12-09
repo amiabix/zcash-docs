@@ -2,6 +2,193 @@
 @import 'fumadocs-ui/css/neutral.css';
 @import 'fumadocs-ui/css/preset.css';
 
+/* Zypherpunk palette (sampled from brand swatches). */
+@theme {
+  --color-zp-ink: #131212;
+  --color-zp-ink-2: #1b1a1a;
+  --color-zp-yellow: #eaf81f;
+  --color-zp-green: #10ff8c;
+  --color-zp-pink: #ff69f6;
+  --color-zp-blue: #44c8f7;
+  --color-zp-red: #f44737;
+  --font-sans:
+    -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'SF Pro Display', var(--font-inter), system-ui,
+    sans-serif;
+  --font-mono: ui-monospace, 'SF Mono', SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+/* Callouts take brand colors. */
+@theme static {
+  --color-fd-info: #44c8f7;
+  --color-fd-warning: #eaf81f;
+  --color-fd-error: #f44737;
+  --color-fd-success: #10ff8c;
+  --color-fd-idea: #ff69f6;
+}
+
+:root {
+  --zp-grid: rgba(19, 18, 18, 0.05);
+  --color-fd-background: #f6f5f1;
+  --color-fd-card: #ffffff;
+  --color-fd-primary: var(--color-zp-ink);
+  --color-fd-primary-foreground: #ffffff;
+  --color-fd-border: rgba(19, 18, 18, 0.14);
+}
+
+.dark {
+  --zp-grid: rgba(255, 255, 255, 0.04);
+  --color-fd-background: var(--color-zp-ink);
+  --color-fd-card: var(--color-zp-ink-2);
+  --color-fd-popover: var(--color-zp-ink-2);
+  --color-fd-muted: #1f1e1e;
+  --color-fd-secondary: #1f1e1e;
+  --color-fd-border: rgba(255, 255, 255, 0.1);
+  --color-fd-primary: var(--color-zp-yellow);
+  --color-fd-primary-foreground: var(--color-zp-ink);
+  --color-fd-ring: var(--color-zp-yellow);
+}
+
+/* The grid from the brand header, behind everything. */
+body {
+  background-color: var(--color-fd-background);
+  background-image:
+    linear-gradient(var(--zp-grid) 1px, transparent 1px),
+    linear-gradient(90deg, var(--zp-grid) 1px, transparent 1px);
+  background-size: 96px 96px;
+}
+
+/* Highlighter blocks, as in the brand sheet. */
+.zp-mark {
+  padding: 0 0.2em;
+  color: var(--color-zp-ink);
+}
+
+/* Sidebar: numbered mono section heads with a palette block, like the brand labels. */
+#nd-sidebar {
+  counter-reset: zp-sec;
+}
+#nd-sidebar p.inline-flex {
+  counter-increment: zp-sec;
+  display: flex;
+  margin-top: 1.75rem;
+  margin-inline-end: 0.5rem;
+  padding-bottom: 0.45rem;
+  border-bottom: 1px solid var(--color-fd-border);
+  font-family: var(--font-mono);
+  font-size: 0.66rem;
+  font-weight: 500;
+  letter-spacing: 0.18em;
+  text-transform: uppercase;
+  color: var(--color-fd-muted-foreground);
+}
+#nd-sidebar p.inline-flex::before {
+  content: counter(zp-sec, decimal-leading-zero);
+  padding: 0.05rem 0.3rem;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  color: var(--color-zp-ink);
+  background: var(--color-zp-yellow);
+}
+#nd-sidebar p.inline-flex:nth-of-type(4n + 2)::before {
+  background: var(--color-zp-green);
+}
+#nd-sidebar p.inline-flex:nth-of-type(4n + 3)::before {
+  background: var(--color-zp-pink);
+}
+#nd-sidebar p.inline-flex:nth-of-type(4n + 4)::before {
+  background: var(--color-zp-blue);
+}
+#nd-sidebar a {
+  border-radius: 0;
+}
+#nd-sidebar a:not([data-active='true']):hover {
+  box-shadow: inset 2px 0 0 var(--color-fd-foreground);
+}
+
+/* Active sidebar item: a solid yellow block. */
+#nd-sidebar a[data-active='true'] {
+  background: var(--color-zp-yellow);
+  color: var(--color-zp-ink);
+  font-weight: 500;
+}
+
+/* "On this page": the same mono label treatment. */
+#toc-title {
+  font-family: var(--font-mono);
+  font-size: 0.66rem;
+  letter-spacing: 0.18em;
+  text-transform: uppercase;
+}
+#nd-toc a[data-active='true'] {
+  color: var(--color-fd-foreground);
+  font-weight: 500;
+}
+
+/* Section headings get a colored block, cycling through the palette. */
+.prose h2 {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  letter-spacing: -0.01em;
+}
+.prose h2::before {
+  content: '';
+  flex: none;
+  width: 0.55em;
+  height: 0.55em;
+  background: var(--color-zp-yellow);
+}
+.prose h2:nth-of-type(4n + 2)::before {
+  background: var(--color-zp-green);
+}
+.prose h2:nth-of-type(4n + 3)::before {
+  background: var(--color-zp-pink);
+}
+.prose h2:nth-of-type(4n + 4)::before {
+  background: var(--color-zp-blue);
+}
+
+/* Diagrams: a framed plate with a running FIG. number. */
+article {
+  counter-reset: zp-fig;
+}
+.zp-figure {
+  counter-increment: zp-fig;
+  margin: 2rem 0;
+  border: 1px solid var(--color-fd-border);
+  background-color: var(--color-fd-card);
+  background-image:
+    linear-gradient(var(--zp-grid) 1px, transparent 1px),
+    linear-gradient(90deg, var(--zp-grid) 1px, transparent 1px);
+  background-size: 24px 24px;
+}
+.zp-figure::before {
+  content: 'FIG. ' counter(zp-fig, decimal-leading-zero);
+  display: block;
+  padding: 0.5rem 0.9rem;
+  border-bottom: 1px solid var(--color-fd-border);
+  font-family: var(--font-mono);
+  font-size: 0.7rem;
+  letter-spacing: 0.18em;
+  color: var(--color-fd-muted-foreground);
+}
+.zp-figure > div {
+  min-height: 8rem;
+  padding: 1.25rem 1rem 1.5rem;
+  overflow-x: auto;
+}
+.zp-figure figcaption {
+  padding: 0.6rem 0.9rem;
+  border-top: 1px solid var(--color-fd-border);
+  font-size: 0.8rem;
+  color: var(--color-fd-muted-foreground);
+}
+.zp-figure svg {
+  display: block;
+  margin: 0 auto;
+  height: auto;
+}
+
 html {
   scrollbar-gutter: stable;
 }

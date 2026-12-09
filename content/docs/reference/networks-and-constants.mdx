@@ -1,0 +1,282 @@
+---
+title: Networks and constants
+description: Address prefixes, ports, branch IDs, activation heights, block timing, money, fees, expiry and NU7 limits for Mainnet, Testnet and Regtest.
+---
+
+A surprising number of Zcash bugs are constant bugs. Someone hard-codes a Mainnet prefix and the app breaks on Testnet, or signs with last year's branch ID, or still assumes 75-second blocks. This page puts those numbers in one place, so you can look them up instead of guessing. The ideas behind them live in [Learn](/docs/learn); here we only give the values.
+
+Zcash has two public networks. Mainnet is where ZEC has real value, and Testnet is a public practice network that runs the same upgrades at different heights. There's also Regtest, a private chain you run on your own machine, where you choose when each upgrade switches on. Regtest borrows most of its encodings from Testnet.
+
+## Telling the networks apart
+
+### Ports and network magic
+
+These are the numbers a node uses on the wire: the ports it listens on, and the magic bytes that mark which network its messages belong to.
+
+| | Mainnet | Testnet | Regtest |
+| --- | --- | --- | --- |
+| P2P port, Zakura default | 8233 | 18233 | 18344 |
+| JSON-RPC port, recommended | 8232 | 18232 | Set it in config |
+| Network magic | `24 e9 27 64` | `fa 1a f9 bf` | `aa e8 3f 5f` |
+| `chain` in `getblockchaininfo` | `main` | `test` | `test` |
+
+Zakura's RPC server stays off until you give it an address to listen on, as [Zakura JSON-RPC](/docs/reference/zakura-rpc) shows. If you use [Thus Spoke Zakura](/docs/tools/thus-spoke-zakura) for Regtest, it publishes its own ports. By default those are 18232 for Zakura RPC, 18233 for P2P and 9067 for lightwalletd, but it's best to read them from `ths endpoints` rather than assume.
+
+### Address and key prefixes
+
+The encoded addresses and keys below each start with a prefix, which makes them easy to recognize in a log; a `utest` address in a Mainnet log stands out at once. Use prefixes only for that. When you accept an address, decode the full string, check its checksum, network and receivers, and reject anything you don't support.
+
+| Type | Encoding | Mainnet | Testnet | Regtest |
+| --- | --- | --- | --- | --- |
+| Transparent P2PKH | Base58Check | `t1` | `tm` | `tm` |
+| Transparent P2SH | Base58Check | `t3` | `t2` | `t2` |
+| TEX address | Bech32m | `tex` | `textest` | not specified |
+| Sapling payment address | Bech32 | `zs` | `ztestsapling` | `zregtestsapling` |
+| Sapling incoming viewing key | Bech32 | `zivks` | `zivktestsapling` | not specified |
+| Sapling extended full viewing key | Bech32 | `zxviews` | `zxviewtestsapling` | not specified |
+| Sapling extended spending key | Bech32 | `secret-extended-key-main` | `secret-extended-key-test` | not specified |
+| Orchard spending key | Bech32m | `secret-orchard-sk-main` | `secret-orchard-sk-test` | not specified |
+| Unified address, ZIP 316 Revision 0 | Bech32m | `u` | `utest` | `uregtest` |
+| Unified full viewing key | Bech32m | `uview` | `uviewtest` | not specified |
+| Unified incoming viewing key | Bech32m | `uivk` | `uivktest` | not specified |
+
+"Not specified" means that neither the ZIPs nor the Zakura source define a Regtest prefix for that type. Regtest transparent addresses use Testnet's lead bytes, and Zakura maps Regtest to Testnet for both P2PKH and P2SH.
+
+You might look for an Ironwood prefix and not find one. Ironwood has no prefix and no receiver type of its own. When someone pays the Orchard receiver of a unified address, the money has landed in Ironwood since NU6.3. [Keys and addresses](/docs/learn/keys-and-addresses) explains why.
+
+### Receiver typecodes
+
+A unified address bundles one or more receivers, and each receiver is tagged with a typecode. When a sender's wallet supports several of them, it picks the one with the best preference:
+
+| Typecode | Receiver | Sender preference |
+| --- | --- | --- |
+| `0x03` | Orchard, so payments land in Ironwood | 1 |
+| `0x02` | Sapling | 2 |
+| `0x01` | Transparent P2SH | 3 |
+| `0x00` | Transparent P2PKH | 3 |
+
+There is no typecode for Sprout.
+
+## Network upgrades: branch IDs and heights
+
+Each network upgrade has a consensus branch ID, and a transaction's signatures commit to the branch ID of the upgrade active at its target height. That's why a transaction signed under one upgrade is invalid once the next one activates; [Transactions](/docs/learn/transactions) tells the full story. The branch ID is the same on every network. Only the activation heights differ.
+
+| Upgrade | Branch ID | Mainnet height | Testnet height | Deployment ZIP |
+| --- | --- | --- | --- | --- |
+| Overwinter | `0x5ba81b19` | 347,500 | 207,500 | ZIPs 201–203, 143 |
+| Sapling | `0x76b809bb` | 419,200 | 280,000 | [205](https://zips.z.cash/zip-0205) |
+| Blossom | `0x2bb40e60` | 653,600 | 584,000 | [206](https://zips.z.cash/zip-0206) |
+| Heartwood | `0xf5b9230b` | 903,000 | 903,800 | [250](https://zips.z.cash/zip-0250) |
+| Canopy | `0xe9ff75a6` | 1,046,400 | 1,028,500 | [251](https://zips.z.cash/zip-0251) |
+| NU5 | `0xc2d6d0b4` | 1,687,104 | 1,842,420 | [252](https://zips.z.cash/zip-0252) |
+| NU6 | `0xc8e71055` | 2,726,400 | 2,976,000 | [253](https://zips.z.cash/zip-0253) |
+| NU6.1 | `0x4dec4df0` | 3,146,400 | 3,536,500 | [255](https://zips.z.cash/zip-0255) |
+| NU6.2 | `0x5437f330` | 3,364,600 | 4,052,000 | [257](https://zips.z.cash/zip-0257) |
+| NU6.3 | `0x37a5165b` | 3,428,143 | 4,134,000 | [258](https://zips.z.cash/zip-0258) |
+| NU7 | `0x77190ad9` | 3,543,405 | 4,465,026 | [259](https://zips.z.cash/zip-0259) |
+| NU8, Draft | `0x42e13092` | not set | not set in the ZIP | [280](https://zips.z.cash/zip-0280) |
+
+NU7 is the latest upgrade on Mainnet. It activated on 6 November 2026. NU8 is still a draft, but its branch ID is already in the draft ZIP and Zakura already knows it. Zakura even schedules NU8 on Testnet at 4,726,000. That height is the node's own choice; the draft ZIP still leaves it to be determined.
+
+### Regtest heights
+
+On Regtest you pick the heights yourself, in Zakura's config file. Keys that contain a dot have to be quoted:
+
+```toml title="zakurad.toml"
+[network]
+network = "Regtest"
+
+[network.testnet_parameters.activation_heights]
+NU5 = 1
+NU6 = 1
+"NU6.1" = 1
+"NU6.2" = 1
+"NU6.3" = 1
+NU7 = 1
+```
+
+If you leave them out, Overwinter through Canopy switch on at height 1, and NU5 and everything after it never switch on at all. [Thus Spoke Zakura](/docs/tools/thus-spoke-zakura) turns on everything through NU6.3 at height 1 and lets you move NU7 with `--nu7-height`.
+
+<Accordions>
+<Accordion title="Minimum protocol versions">
+Nodes must advertise at least these protocol versions once each upgrade is active:
+
+| Upgrade | Testnet | Mainnet |
+| --- | --- | --- |
+| NU6.3 | 170160 | 170160 |
+| NU7 | 170180 | 170190 |
+| NU8, Draft | 170200 | 170210 |
+</Accordion>
+<Accordion title="Draft: ZIP 316 Revision 2 prefixes">
+Revision 2 of ZIP 316 is a draft. It would replace `u` with `zu` for shielded-only unified addresses and `tu` for ones with a transparent receiver, and use `uvf` and `uvi` for full and incoming viewing keys, adding `test` on Testnet. Zakura already reads `tu`, `tutest` and `turegtest` strings as the addresses of its draft post-quantum transparent outputs. Don't emit Revision 2 encodings until the revision is final and your SDK supports it.
+</Accordion>
+</Accordions>
+
+## Time: blocks and expiry
+
+### Block timing
+
+Since NU7, a new block arrives every 25 seconds on average. That's about 3,456 blocks a day.
+
+| Constant | Value since NU7 |
+| --- | --- |
+| Target spacing | 25 s |
+| Difficulty averaging window | 102 blocks |
+| Coinbase maturity | 100 blocks, for transparent coinbase outputs only |
+| Recommended anchor depth, for wallets | 3 blocks |
+| Recommended rollback support, for nodes | at least 600 blocks |
+
+Coinbase maturity and anchor depth didn't change at NU7. The maturity rule covers only transparent coinbase outputs; shielded coinbase notes have no consensus maturity at all. Zakura keeps up to 1,000 blocks unfinalized, which is its own local policy.
+
+Be careful when you turn block counts into time. The spacing has changed twice, so a historical scan or a time estimate has to use the spacing that was in force at each height.
+
+<Accordions>
+<Accordion title="Block timing before NU7">
+| Era | Target spacing | Blocks per day | Difficulty window |
+| --- | --- | --- | --- |
+| Before Blossom | 150 s | about 576 | 17 blocks |
+| Blossom to NU7 | 75 s | about 1,152 | 17 blocks |
+| From NU7 | 25 s | about 3,456 | 102 blocks |
+</Accordion>
+</Accordions>
+
+### Transaction format and expiry
+
+A transaction can say when it stops being valid, so a payment that never gets mined doesn't hang around forever. These are the rules for that, along with the format constants you'll meet when you parse a transaction.
+
+| Constant | Value |
+| --- | --- |
+| Valid versions from NU7 | v5 and v6; v4 is invalid |
+| v5 version group ID | `0x26A7270A` |
+| v6 version group ID | `0xD884B698` |
+| Ironwood bundle | v6 only |
+| `nActionsIronwood` | less than 2¹⁶ per transaction |
+| Largest `nExpiryHeight` | 499,999,999, except for coinbase |
+| `nExpiryHeight = 0` | Expiry disabled |
+| Coinbase `nExpiryHeight` | Equal to the block height, since NU5 |
+| Recommended default expiry delta | 120 blocks after the target height, since NU7 |
+
+The 120-block default is a wallet recommendation from [ZIP 218](https://zips.z.cash/zip-0218), not a consensus rule, and SDKs choose their own. zcash.js, for example, defaults to 80 blocks after the target height.
+
+<Accordions>
+<Accordion title="Default expiry before NU7">
+Expiry began at Overwinter. Each default kept a window of roughly 50 minutes at the block spacing of its time:
+
+| Era | Recommended default delta |
+| --- | --- |
+| Overwinter until Blossom | 20 blocks |
+| Blossom until NU7 | 40 blocks |
+| From NU7 | 120 blocks |
+</Accordion>
+</Accordions>
+
+## Money and fees
+
+### Money
+
+ZEC is divisible into 100 million zatoshis, and every amount on the chain is a whole number of zatoshis.
+
+| Constant | Value |
+| --- | --- |
+| Smallest unit | 1 zatoshi = 10⁻⁸ ZEC |
+| 1 ZEC | 100,000,000 zatoshis |
+| `MAX_MONEY` | 2.1 × 10¹⁵ zatoshis, which is 21,000,000 ZEC |
+
+Keep amounts as integer zatoshis in your code, never as floating-point ZEC. `MAX_MONEY` is the upper bound on every note value and every pool's total. The [turnstile](/docs/learn/value-pools#the-turnstile) rejects any block that would push a pool below zero or the total above it.
+
+### Fees
+
+The fee a wallet should pay comes from [ZIP 317](https://zips.z.cash/zip-0317). It's a convention that wallets follow, not a consensus rule:
+
+```text
+conventional_fee = marginal_fee × max(grace_actions, logical_actions)
+```
+
+| Constant | Value |
+| --- | --- |
+| `marginal_fee` | 5,000 zatoshis |
+| `grace_actions` | 2 |
+| `p2pkh_standard_input_size` | 150 bytes |
+| `p2pkh_standard_output_size` | 34 bytes |
+| `weight_ratio_cap` | 4 |
+| `block_unpaid_action_limit` | 50 |
+| Smallest conventional fee | 10,000 zatoshis, which is 2 × 5,000 |
+
+Let's check it with Alice's payment to Bob. It uses two Ironwood Actions, so it pays 2 × 5,000 = 10,000 zatoshis, or 0.0001 ZEC.
+
+<Accordions>
+<Accordion title="ZIP 317 revisions">
+| Revision | Status | `marginal_fee` | What it changes |
+| --- | --- | --- | --- |
+| Revision 0 | Active | 5,000 zatoshis | The base rule |
+| Revision 1, NU6.3 | Active | 5,000 zatoshis | Counts Ironwood Actions as logical actions |
+| Revision 2, [ZIP 2009](https://zips.z.cash/zip-2009) | Proposed | 1,000 zatoshis | Would raise `weight_ratio_cap` to 10 and apply from height 3,590,000 on Mainnet and 4,465,026 on Testnet. Not part of NU7 |
+</Accordion>
+</Accordions>
+
+#### Four fee numbers, four readers
+
+You'll find several different "fee" numbers around Zcash, and it's easy to grab the wrong one. Each answers a different question, so pick the row that matches what you're writing:
+
+| You are writing | The number you need | Value today | Where it comes from |
+| --- | --- | --- | --- |
+| A wallet | ZIP 317 conventional fee for the active revision | 5,000 zatoshis per logical action, at least 2 | ZIP 317 Revisions 0 and 1, Active |
+| Node or mempool tooling | The node's admission policy | Zakura: 400 zatoshis marginal fee, no unpaid actions | Zakura's `zip317.rs`, a node policy |
+| An RPC client asking a node | What `getstandardfee` returns | At least 1,000 zatoshis per action, version 0 | Zakura RPC |
+| A miner or block template | The block-level fee split since NU7 | The NSM gets `floor(6 × fees / 10)` of the block's total fees; the coinbase claims the rest | [ZIP 235](https://zips.z.cash/zip-0235), Final |
+
+A wallet should pay the first number. The node's lower admission floor and `getstandardfee` are not wallet fees, so don't copy them into wallet code.
+
+If you build block templates, the last row needs care. The NSM contribution is worked out once, on the whole block's fees, and rounded down. The coinbase must then claim exactly `BlockSubsidy(height) + MinerFees(height) + totalDeferredInput(height)`, where `MinerFees` is the block's fees minus the NSM contribution. A template that claims all the fees is invalid whenever the contribution is more than zero.
+
+### Memos
+
+Every shielded output carries a 512-byte memo field. Its first byte tells a reader how to interpret the rest:
+
+| Constant | Value |
+| --- | --- |
+| Memo field | 512 bytes, in every Sapling, Orchard and Ironwood output |
+| Text memo | first byte `0x00`–`0xF4`, UTF-8 |
+| No memo | `0xF6` followed by 511 zero bytes |
+| Arbitrary data | first byte `0xFF` |
+
+These rules come from [ZIP 302](https://zips.z.cash/zip-0302), which is still a draft. [Transactions](/docs/learn/transactions) shows memos in use.
+
+## NU7 shielded limits
+
+NU7 put a ceiling on how much shielded work a single block can hold. There's one shared budget for the whole block, and a cap for each pool inside it:
+
+| Constant | Value | What counts |
+| --- | --- | --- |
+| `GlobalShieldedBudget` | 330 | Orchard Actions + Ironwood Actions + Sapling spends + Sapling outputs + 2 × Sprout JoinSplits |
+| `OrchardProtocolBlockActionLimit` | 330 | Orchard Actions per block, and separately, Ironwood Actions per block |
+| `SaplingBlockIOLimit` | 300 | Sapling spends + outputs per block |
+| `SproutBlockJoinSplitLimit` | 0 | Sprout JoinSplits per block |
+
+Orchard and Ironwood don't get budgets of their own. An Action in either pool uses one unit of the same 330. Alice's two-Action payment, for example, uses 2 of the 330 units in its block. A transaction that breaks a limit all by itself can never be mined after NU7, so wallets shouldn't build one and nodes shouldn't relay it.
+
+<Accordions>
+<Accordion title="Draft: ZIP 223, 20-second blocks">
+[ZIP 223](https://zips.z.cash/zip-0223) is a draft. In some later upgrade it would cut the target spacing from 25 to 20 seconds and lower the limits by 20%, to 264 Orchard-protocol Actions and 240 Sapling inputs and outputs. Nothing is scheduled.
+</Accordion>
+</Accordions>
+
+## Summary
+
+Almost every constant on this page depends on the network, the height, or both. Prefixes, ports and activation heights change from network to network. Branch IDs don't, but the target height decides which upgrade's branch ID you sign with, so a transaction signed for NU6.3 is invalid once NU7 is active. Let your SDK's network object supply these values rather than copying literals.
+
+Two numbers deserve extra care. Turn blocks into time using the spacing in force at that height, because it has been 150, 75 and now 25 seconds. And in a wallet, pay the ZIP 317 conventional fee, not one of the node's numbers. Anything marked Draft or Proposed here, like ZIP 316 Revision 2, ZIP 2009 or NU8, is worth checking again before you rely on it.
+
+Next, let's talk to a node: [Zakura JSON-RPC](/docs/reference/zakura-rpc).
+
+<Accordions>
+<Accordion title="Sources">
+- Branch IDs, heights, block timing, money, memos and limits: the [Zcash Protocol Specification](https://zips.z.cash/protocol/protocol.pdf) and ZIPs at zcash/zips commit `31fabec` (8 December 2026), whose index lists NU7 as the latest settled upgrade.
+- Deployment ZIPs: [259](https://zips.z.cash/zip-0259) for NU7 and [280](https://zips.z.cash/zip-0280), Draft, for NU8.
+- Prefixes: [ZIP 32](https://zips.z.cash/zip-0032), [ZIP 173](https://zips.z.cash/zip-0173), [ZIP 316](https://zips.z.cash/zip-0316) and [ZIP 320](https://zips.z.cash/zip-0320).
+- Spacing, budgets and the 120-block expiry: [ZIP 218](https://zips.z.cash/zip-0218), Final. Expiry rules: [ZIP 203](https://zips.z.cash/zip-0203). Transaction versions: [ZIP 2003](https://zips.z.cash/zip-2003).
+- Fees: [ZIP 317](https://zips.z.cash/zip-0317), [ZIP 2009](https://zips.z.cash/zip-2009), Proposed, [ZIP 235](https://zips.z.cash/zip-0235) and [ZIP 236](https://zips.z.cash/zip-0236). Memos: [ZIP 302](https://zips.z.cash/zip-0302), Draft.
+- Ports, network magic, the NU8 Testnet height and node fee policy: Zakura commit `bc77ed7` (8 December 2026).
+- The 80-block expiry default: `@zcashlabs/zcash.js` 1.0.0-rc.1, the published package, which agrees with the repository at 1.0.0-rc.2.
+</Accordion>
+</Accordions>

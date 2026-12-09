@@ -1,0 +1,104 @@
+---
+title: Keys and addresses
+description: From a seed phrase to spending keys, viewing keys and unified addresses.
+---
+
+Alice's payment has needed a surprising number of keys so far. Bob's wallet needed one to decrypt his new note. Alice's wallet needed `nk` to compute the nullifier of her old note, and something else again to authorize spending it. Where do all these keys come from, and why are there so many?
+
+Zcash splits the power over an account into separate keys, each derived from the one above it and each able to do less. That's what lets you give an auditor or a point-of-sale terminal some visibility without giving it the money. In this chapter we'll follow the keys from a seed phrase down to the addresses Alice and Bob hand out.
+
+## From seed to account
+
+A wallet starts from a seed, usually a BIP 39 word list. From it, ZIP 32 derives a separate tree of keys for each shielded protocol, Sapling and Orchard, and each tree can hold many accounts. An account is an independent set of keys. One account's Orchard keys cover both pools that use the Orchard protocol, Orchard and Ironwood, which is why Alice's single account can hold an old Orchard note and her new Ironwood ones.
+
+## The key hierarchy
+
+Each account has a spending key at the top. From it, the protocol derives weaker and weaker keys.
+
+<KeyHierarchy />
+
+The spending key authorizes spends. It's the one key that can move money, so it stays in the owner's wallet or signer. The keys below it can only look.
+
+Suppose Bob runs a shop. Give his checkout terminal an incoming viewing key, or IVK, and it can report the 1 ZEC arriving from Alice, memo included. Give his auditor the full viewing key, and the auditor can also tell when Bob later spends that note, because the full viewing key holds `nk` and can compute the note's nullifier. Neither of them can authorize the spend.
+
+The last key shows up when Alice opens her sent history. Her wallet found her 1.9999 ZEC change with her IVK and noticed her 3 ZEC note was spent using `nk`. To show "sent 1 ZEC to Bob", it decrypts Bob's output with her outgoing viewing key. That works for any output the account created, unless the sender chose to make it unrecoverable. The outgoing viewing key can be derived from the full viewing key, so an auditor holding that can see those outputs too.
+
+## External and internal
+
+Each account actually has two IVKs, because it has two scopes. External addresses are the ones the account hands out to be paid. Internal addresses are for the wallet's own use, such as change and moving funds between its own pools. "External" doesn't mean "someone else's": both scopes belong to the same account.
+
+Wallets don't hand out internal addresses, though anyone holding the account's full viewing key can derive them. Alice's change goes to an internal address, and her internal IVK finds it. So an auditor given only her external IVK would see payments people sent her, but not her change.
+
+## One key, many addresses
+
+An IVK can produce a very large number of diversified addresses. They can't be linked to each other on the chain, and the same IVK finds payments to any of them. So a merchant can give every customer or every invoice a fresh address, and scanning costs nothing extra.
+
+## Ironwood uses Orchard keys
+
+Alice's payment lands in Ironwood, but Ironwood has no address format of its own. So how does Bob's address say "Ironwood"? It doesn't need to. Ironwood adds no new keys and no new address format. Orchard spending and viewing keys control notes in both the Orchard and Ironwood pools, and an IVK decrypts notes in both. A receiver belongs to the Orchard protocol, not to a pool.
+
+So when Alice's wallet pays the Orchard receiver in Bob's address, the sender gets to choose which pool the note goes into. Since NU6.3 that has to be Ironwood: consensus forbids new value entering Orchard, and the wallet guidance says to use Ironwood. This holds for addresses Bob handed out before NU6.3, too. Nothing about the address string changes.
+
+## Unified addresses
+
+Bob gave Alice a unified address. A unified address packs one or more receivers of different types into a single string, so that senders with different capabilities can all pay it. It must contain at least one shielded receiver, and it can't contain both kinds of transparent receiver.
+
+When Alice's wallet pays a unified address, it must use the most preferred receiver it supports. Orchard comes first, which today means the money lands in Ironwood. Sapling is second, and transparent is last.
+
+<UnifiedAddress />
+
+You'll also meet older, single-receiver addresses. On Mainnet, transparent addresses start with `t1` for pay-to-public-key-hash and `t3` for pay-to-script-hash, Sapling addresses start with `zs`, and unified addresses start with `u`. Testnet and Regtest use other prefixes, listed in [Networks and constants](/docs/reference/networks-and-constants#address-and-key-prefixes). Prefixes help you spot a wrong-network address in a log, but always validate an address by parsing the whole string.
+
+## TEX addresses
+
+Some recipients, typically exchanges, need to know which address every deposit came from, so they can send funds back. For them there's the TEX address: an ordinary pay-to-public-key-hash address in a new encoding, starting with `tex`, that tells the sender to pay from transparent funds only. Older wallets don't recognize it, so they can't pay it by mistake from shielded funds. A sender holding only shielded funds makes two transactions: first it unshields to a temporary transparent address, then it pays the TEX address from there. The wallet has to keep watching that temporary address, because that's where a refund would arrive.
+
+<Callout type="warn" title="Restoring from seed after NU6.3">
+  An account's Orchard-protocol addresses depend on a flag called `use_qsk`, described below. The draft wallet guidance says a wallet restoring such an account from its seed may need to scan with four IVKs, external and internal, each with `use_qsk` on and off. A wallet that scans with fewer may miss funds sent to the others, so check what your SDK implements.
+</Callout>
+
+<Accordions>
+<Accordion title="Going further: derivation paths and key parts">
+ZIP 32 derives each protocol's keys along hardened paths in the style of BIP 44:
+
+```text
+m_Sapling / 32' / coin_type' / account'
+m_Orchard / 32' / coin_type' / account'
+```
+
+`32'` is the purpose constant. `coin_type` follows SLIP 44, and every testnet uses index `1`.
+
+A Sapling expanded spending key has three parts: a spend authorizing key `ask`, a nullifier private key `nsk`, and an outgoing viewing key `ovk`. Its full viewing key is `(ak, nk, ovk)`, the IVK `ivk` is derived from that, and each address is a diversifier and transmission key pair `(d, pk_d)`.
+
+An Orchard spending key `sk` derives the spend authorizing key `ask` and a full viewing key `(ak, nk, rivk)`. From the full viewing key come the incoming viewing key, made of a diversifier key `dk` and `ivk`, and the outgoing viewing key `ovk`. Addresses are derived from `dk` and `ivk`.
+</Accordion>
+<Accordion title="Going further: the use_qsk flag">
+ZIP 2005 added a flag, `use_qsk`, that changes how `rivk` is derived. It supports holding spend authority separately, through a "quantum spending key", for setups such as hardware wallets and FROST threshold signing, where several parties jointly hold a key. Because `ivk`, `dk` and `ovk` all derive through `rivk`, an account's addresses depend on `use_qsk`.
+
+ZIP 326, a draft, says one account must use a single `use_qsk` value, and that production wallets must not have generated `use_qsk = true` keys before NU6.3 activated on Mainnet.
+</Accordion>
+<Accordion title="Going further: how many diversified addresses?">
+ZIP 32 puts the limit at about 2⁸⁷ addresses per Sapling account, because about half of Sapling diversifiers are invalid, and 2⁸⁸ per Orchard account, where every diversifier is valid. Transparent receivers are different: each one is a separate key the wallet has to track.
+</Accordion>
+<Accordion title="Going further: unified address encoding">
+The preference order decides which receiver a sender uses. It isn't the order inside the encoding, where receivers are stored in ascending typecode order and a parser must reject anything else. There's no Sprout typecode. Revision 2 of ZIP 316, still a draft, would add new prefixes; don't emit them until it's final and your SDK supports it. [Networks and constants](/docs/reference/networks-and-constants#receiver-typecodes) lists the typecodes and both sets of prefixes.
+</Accordion>
+</Accordions>
+
+## Summary
+
+An account's power is split across keys. The spending key moves money, the full viewing key sees everything including spends, an incoming viewing key sees money arriving at one scope, and the outgoing viewing key shows what the account sent. Orchard-protocol keys cover both Orchard and Ironwood, so an Orchard receiver is how money reaches Ironwood.
+
+For your own code: hand out unified addresses with an Orchard receiver, adding Sapling or transparent receivers only if senders that can't use Orchard must pay you. Rotate shielded addresses freely, share the weakest key that does the job, and accept TEX addresses.
+
+We now have every piece Alice's wallet needs. Next, let's put them together into a real transaction: [Transactions](/docs/learn/transactions).
+
+<Accordions>
+<Accordion title="Sources">
+- Key derivation and diversifier limits: [ZIP 32](https://zips.z.cash/zip-0032). Key components and address prefixes: the [Zcash Protocol Specification](https://zips.z.cash/protocol/protocol.pdf).
+- Ironwood keys: [ZIP 229](https://zips.z.cash/zip-0229). Wallet scanning and sending rules: [ZIP 326](https://zips.z.cash/zip-0326) (Draft).
+- `use_qsk`: [ZIP 2005](https://zips.z.cash/zip-2005).
+- Unified addresses: [ZIP 316](https://zips.z.cash/zip-0316). Revision 2 is a Draft.
+- TEX addresses: [ZIP 320](https://zips.z.cash/zip-0320) (Active).
+</Accordion>
+</Accordions>

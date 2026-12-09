@@ -1,0 +1,19 @@
+{
+  "title": "Build",
+  "description": "Guides for building with Zcash",
+  "root": true,
+  "pages": [
+    "index",
+    "---Get started---",
+    "local-chain",
+    "first-payment",
+    "---Integrate---",
+    "accept-payments",
+    "shop-failures",
+    "exchange-integration",
+    "exchange-failures",
+    "---Operate---",
+    "run-a-node",
+    "production"
+  ]
+}

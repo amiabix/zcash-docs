@@ -1,0 +1,204 @@
+---
+title: How an instance works
+description: Follow Alice's payment through the services of a THS instance, and see who owns each fact, where test money comes from, and why a balance is not a quote.
+---
+
+In the last chapter, one command made Alice pay Bob. If you had the dashboard open while it ran, you may have seen something odd: the Network page showed a new block, while the Wallet page still showed the old balances for a moment. Was one of them wrong?
+
+Neither was. They were answers from two different services, taken at slightly different moments. In this chapter we'll look inside an instance to see which service owns which fact. Then we'll follow money through it: where the faucet gets its coins, why a balance isn't the same as what you can send, and what the server actually did with Alice's payment.
+
+## The services
+
+Each instance runs three services, plus the launcher that looks after them.
+
+Zakura is the full node. It owns the Regtest blocks, the mempool and the JSON-RPC interface; [Nodes and light clients](/docs/learn/nodes-and-light-clients) describes what a full node does. lightwalletd follows Zakura and serves [compact blocks](/docs/learn/nodes-and-light-clients#lightwalletd-and-compact-blocks) over gRPC. `ths-server` serves the dashboard and the HTTP API under `/api/v1/`. Inside it are two things we'll keep coming back to: a wallet built on the Zcash wallet SDK, which scans and broadcasts through lightwalletd, and a SQLite store for development records. Finally, the launcher, `ths`, starts these services, supervises them, and deletes the instance when it stops.
+
+When the services run natively, every listener binds to `127.0.0.1`, and each instance has its own data directory.
+
+## Who owns which fact
+
+Here's the answer to our puzzle. The Network page can show the block with Alice's payment as soon as Zakura accepts it. Bob's balance changes later, once the wallet has scanned that block. During that gap, both pages are right. To see why, let's look at what each service is the authority on.
+
+Zakura owns the chain itself: the tip's height and hash, the mempool, and the answer to "is this transaction in a block?" You ask it through JSON-RPC, or through the server's explorer pages. lightwalletd owns a compact-block index of Zakura's chain, which light clients read.
+
+The wallet inside `ths-server` owns balances. It keeps the notes and transparent outputs it has found, and what each account can spend, in a database called `wallet.db`. You read it through `GET /api/v1/accounts`.
+
+The SQLite store owns records of requests. Its database, `ths.db`, holds the seed, the account records, and the payment journal: a row for every send or faucet request, with its idempotency key, transaction ID and status. You read one row through `GET /api/v1/activity?idempotency_key=<key>`.
+
+The browser owns nothing. It keeps its own UI state and a cache of what the server told it.
+
+The two databases answer different questions. `wallet.db` answers "what can this account spend?" `ths.db` answers "which request produced which transaction?" You can't rebuild a balance by adding up activity.
+
+## Following a block
+
+Now we can explain the dashboard. A new block reaches the balances in stages, and each stage can trail the one before it.
+
+<ThsStateOwnership />
+
+First, Zakura moves its tip, which we'll call the node tip. Then lightwalletd indexes compact blocks from that chain. Then the wallet scans through lightwalletd and compares its checkpoint, height and hash, with Zakura before it publishes a fresh wallet snapshot, the server's latest settled view of the balances. If the chain reorganized in between, it rewinds to a block both agree on and scans again. Last, the server sends a `wallet`, `chain` or `sync` event on `GET /api/v1/events`. The dashboard treats that event as a hint to fetch `GET /api/v1/accounts` again; the event itself carries no balances.
+
+So when the Network page showed a new block and the Wallet page didn't, we were simply looking between the first stage and the third.
+
+Requests take a separate path. When Alice paid Bob, the server wrote her request into the payment journal, and it updates that row as the payment moves along. There are two ways to read it. The keyed read, `GET /api/v1/activity?idempotency_key=<key>`, returns that one stored payment as a one-item array, or `[]` if there's none. The unkeyed read, `GET /api/v1/activity`, is a feed: it merges the journal, records of faucet payments to outside addresses, and transactions the wallet found on chain, removes duplicates, then filters and pages the result. Feed entries carry more fields than the keyed record.
+
+Confirmation checks and wallet scanning run independently. That means a payment can say `confirmed` before the wallet snapshot shows the new balance.
+
+## Is the wallet caught up?
+
+`GET /api/v1/status` tells you where each stage is. Under `node` you'll find Zakura's tip height and hash. Under `wallet_sync` you'll find the last sync attempt's `state`, which is `ready`, `syncing` or `error`, along with the heights and hashes the wallet has observed and fully scanned. And two top-level fields, `settled` and `settlement_blocker`, say whether the node, lightwalletd and the wallet agree on one tip, and if not, why not.
+
+This matters for your own code. `GET /api/v1/accounts` always returns the last snapshot, even while a new scan is running or after one has failed. So check that `wallet_sync.state` is `ready` before you trust a balance, and require `settled: true`, or run `ths wait`, when the node and the wallet must agree.
+
+## Six accounts from one seed
+
+Let's turn from facts to money. `ths-server` derives six wallet accounts from its one fixed seed. Accounts 1 to 5 are yours to use; Alice is Account 1 and Bob is Account 2. Account 6 is a hidden treasury. Mining rewards go to it, and the faucet pays from it. It never appears in the account list, the balance totals or the CLI.
+
+Each development account has a transparent address and a unified address. Because the seed is fixed, every instance on every machine has these same addresses. A different instance name gives you a different chain, not different keys.
+
+```bash
+ths wallet balances          # ZEC, with addresses
+ths wallet balances --json   # integer zatoshi
+```
+
+`GET /api/v1/accounts` returns the same five accounts, with their addresses, unified full viewing keys and balances. In the dashboard, `/wallet/accounts/1` to `/wallet/accounts/5` show each account's addresses and viewing key. Spending keys are never shown there.
+
+## Two pools per account
+
+Each account has two balances, held in two different [value pools](/docs/learn/value-pools), and they're spent separately.
+
+The transparent pool holds ordinary coins at the transparent address, and anyone looking at the chain can see their addresses and amounts. The Ironwood pool holds shielded [notes](/docs/learn/notes-and-commitments). The recipient and memo of an Ironwood payment are hidden, and the wallet finds its own notes by scanning. Paying an account in Ironwood uses the Orchard receiver of its unified address, which lands in Ironwood; [Keys and addresses](/docs/learn/keys-and-addresses) explains receivers.
+
+The API names these pools `transparent` and `ironwood`, and accepts nothing else. It rejects `orchard`, because Orchard stops accepting deposits once NU6.3 is active, and on this chain that's from height 1. An Ironwood send spends only Ironwood inputs; it can't top up from the transparent pool. The total on the dashboard is just the sum of the two.
+
+Amounts come in two units. The dashboard and CLI take ZEC, with up to 8 decimal places. The HTTP API takes zatoshi as integers, where 1 ZEC is 100,000,000 zatoshi. Integers in JSON mean a floating-point rounding error can never pick the wrong amount.
+
+## Giving Bob some transparent ZEC
+
+Bob has 1 ZEC in Ironwood now. Let's give him some transparent ZEC as well, from the faucet:
+
+```bash
+ths wallet faucet --accounts 2 --amount 1 --pool transparent
+```
+
+`--accounts` takes a comma-separated list, such as `1,2,3,5`, and each listed account gets its own payment. `--pool` defaults to `ironwood` and `--amount` to 1 ZEC. In the dashboard, select Fund on Account 2's card, or Faucet in the page header, choose Account 2, the Transparent pool and 1 ZEC, and select Add funds. The command prints the transaction ID and status, and once the payment is confirmed and the wallet catches up, Bob has 1 transparent ZEC beside his 1 Ironwood ZEC.
+
+The faucet can also pay an address outside the five accounts, such as one your own application's wallet derived:
+
+```bash
+ths faucet <REGTEST_ADDRESS> --amount 2.5
+```
+
+It defaults to 1 ZEC, allows at most 5, and takes no memo. The dashboard calls this Faucet, then External address.
+
+## Where faucet money comes from
+
+The faucet doesn't create coins out of thin air. It pays from the treasury, Account 6, and mining fills the treasury.
+
+<ThsTreasuryFunding />
+
+Every block Zakura mines pays its reward to Account 6's transparent address. A mining reward can't be spent until it has 100 confirmations. So when the treasury doesn't have enough spendable Ironwood for a faucet request, the server mines as many blocks as it needs for a reward to mature, then shields that reward into Account 6's Ironwood pool. The faucet pays the requested account and pool from there, at most 5 ZEC per account per request.
+
+This is why a single faucet request can move the tip by more than one block. It's also why the wallet's routine sync skips the treasury's transparent coins: the server only looks them up when it needs to refill.
+
+## A balance is not a quote
+
+Before Alice sends anything, it's tempting to compare the amount with her balance. But a balance is only what the wallet holds. It doesn't promise that the next transaction can spend all of it. The wallet has to pick real notes or coins, add a fee on top of the amount, and fresh change may not be spendable yet.
+
+So ask for a quote instead. A quote builds a dry-run proposal for one account and one route between pools, and broadcasts nothing:
+
+```bash
+ths wallet quote --from 1 --source-pool ironwood --destination-pool ironwood
+```
+
+From the API, the same quote is a POST to `/api/v1/send/quote`:
+
+```bash
+curl -fsS "$THS_API_URL/api/v1/send/quote" \
+  -H 'content-type: application/json' \
+  --data '{"from_account":1,"source_pool":"ironwood","destination_pool":"ironwood"}'
+```
+
+The answer has three integer fields. `available_zatoshi` is what the proposal could spend from the source pool, which can be less than the pool's balance, for example while change isn't spendable yet. `fee_zatoshi` is the fee for this route; it depends on the destination pool, not on which account receives. And `max_zatoshi` is the most you can send on this route. That's the number to compare your amount with. A quote is a snapshot, though, not a reservation.
+
+## What happened when Alice paid Bob
+
+Now we can go back to the command from the last chapter and see what the server did with it. The short answer is that the request returned long before the transaction was mined. The server writes the payment down first, then does the wallet work in the background.
+
+<ThsSendLifecycle />
+
+First, once startup has finished, the server validates the request: accounts 1 to 5, pools, amount, memo and the idempotency key. If anything is wrong, it answers HTTP 400 and records nothing.
+
+Next, it records the intent. The request goes into the payment journal with status `preparing`, and the server returns that stored row with HTTP 202 and a `Location` header, such as `/api/v1/activity?idempotency_key=<key>`. At this point `txid` is still empty.
+
+Then, in the background, the wallet syncs, the SDK picks inputs and a fee, and it builds the transaction. The server saves the transaction ID and the raw transaction bytes, and marks the row `prepared`, all before anything is broadcast.
+
+Then it broadcasts. The saved bytes go to lightwalletd and the row becomes `broadcast`. If the node already knows that transaction, the server simply carries on with it.
+
+Finally, it confirms. The server asks Zakura whether the transaction is in a block. In the default mining mode, it mines one block if needed, waits for the wallet, and asks again. Success stores `confirmed`, together with the hash of the block. If that mining fails, the row can stay at `broadcast`.
+
+Why this order: record the intent, save the transaction, then broadcast? Because nothing is lost if something goes wrong partway. A dropped response, a closed browser or a server restart doesn't lose the payment. Background work picks it up again from what was saved, for as long as the instance's databases exist. `preparing`, `prepared` and `broadcast` are pending statuses; `confirmed` and `failed` are terminal. A faucet request follows the same path, with the treasury as the source.
+
+There are two ways off this path. If the server finds the saved transaction already in a block, it records `confirmed` straight away, even from `prepared`. And if it proves that the saved transaction expired without being mined, it resets the payment to `preparing` with an empty `txid` and builds a new transaction under the same key. So the idempotency key, not the first transaction ID you saw, is what identifies a payment. [Retries and failures](/docs/tools/thus-spoke-zakura/retries) builds on this.
+
+## Moving between pools
+
+A send chooses a source and a destination. The source is an account from 1 to 5 and the pool to spend from: `transparent` spends that account's transparent coins, `ironwood` spends its notes. The destination is an account and a pool, or an outside Regtest address, in which case the address decides the pool. In the CLI that's `--to-address`; in the dashboard it's Other address.
+
+Two shortcuts move money between one account's pools:
+
+```bash
+ths wallet shield   --from 2 --to 2 --amount 0.5   # transparent -> Ironwood
+ths wallet unshield --from 2 --to 2 --amount 0.2   # Ironwood -> transparent
+```
+
+## Looking at the result
+
+There are three places to look after a payment. Recent activity in the dashboard, or `ths wallet activity`, shows the request, its transaction ID and status. The Explorer shows public chain data: blocks, transactions and transparent addresses, but never Ironwood recipients or memos. To see those, use the Decrypt actions button on a transaction, or ask the wallet directly:
+
+```bash
+ths wallet tx "$TXID" --account 2
+```
+
+This shows what the local wallet recorded for that transaction across accounts 1 to 5: outputs, change, memos, spends and the fee. The same record is at `GET /api/v1/transactions/{txid}/wallet`.
+
+These views can disagree for a while without contradicting each other. The Network page shows the node tip. Activity shows which request produced which transaction, and whether a confirming block was recorded. Balances show what the wallet's last reconciled scan says each account holds.
+
+<Accordions>
+<Accordion title="Going further: rules a send must follow">
+The server enforces these rules on every send:
+
+- The same account can be both source and destination only if the pools differ.
+- The fee comes out of the source, on top of the amount.
+- A memo is allowed only for an Ironwood destination, up to 512 bytes of UTF-8, which isn't the same as 512 characters. `--memo ""` sends an explicit empty memo, a different request from sending no memo.
+- A transparent output must be at least 54 zatoshi.
+- Change from a transparent source comes back to the source account as Ironwood, so a transparent balance can drop by more than the amount sent.
+- A unified address used as a send destination must have an Ironwood receiver, that is, an Orchard receiver.
+</Accordion>
+<Accordion title="Going further: addresses the faucet accepts">
+`ths faucet` takes a transparent Regtest address, or a unified Regtest address with an Ironwood receiver. A unified address with only a transparent receiver is paid transparently. One with a Sapling receiver but no Orchard receiver is rejected.
+</Accordion>
+<Accordion title="Going further: quote details">
+The CLI's `--json` quote also echoes the route: `from_account`, `source_pool` and `destination_pool`. A transparent send can use at most 1,333 inputs, so an account with more transparent coins than that can quote less than its full transparent balance. For a transparent destination, a `max_zatoshi` below the 54-zatoshi dust threshold is reported as 0.
+</Accordion>
+<Accordion title="Going further: Docker networking and the Host header">
+With `--docker`, the services run as containers on a network of their own. Listeners inside that network can use `0.0.0.0`, but every port published to your machine binds to `127.0.0.1`. Separately, `ths-server` rejects a request whose `Host` header is present and names anything other than `localhost` or a loopback IP. Requests with no `Host` header are allowed.
+</Accordion>
+</Accordions>
+
+## Summary
+
+An instance is a small team of services, each the authority on one thing. Zakura owns the chain, lightwalletd indexes it, the wallet owns balances, and the SQLite store owns the record of every request. A block reaches the balances in stages, so the dashboard's pages can briefly disagree without either being wrong, and `GET /api/v1/status` tells you how far each stage has got.
+
+Money follows the same care. The faucet pays from a treasury that mining fills, a quote rather than a balance tells you what you can send, and a payment is written down before it's built and built before it's broadcast. Its idempotency key, not its transaction ID, is its identity.
+
+Next, we'll take over mining ourselves and start rewriting history: [Mining, sync and reorgs](/docs/tools/thus-spoke-zakura/mining-sync-reorgs).
+
+<Accordions>
+<Accordion title="Sources">
+- Services, ownership and the two databases: THS `book/architecture/`, `crates/ths-server/src/db/schema.rs`, `crates/ths-server/src/wallet.rs`.
+- Status and settlement fields: THS `crates/ths-server/src/api/status.rs`.
+- Accounts, pools and quotes: THS `book/accounts-and-balances.md`, `crates/ths-server/src/api/payments.rs`, `crates/ths-server/src/wallet/payments.rs`.
+- Treasury: THS `crates/ths-server/src/payments/treasury.rs`.
+- Send lifecycle: THS `crates/ths-server/src/payments/submission.rs`, `crates/ths-server/src/payments/execution.rs`, `crates/ths-server/src/payments/confirmation.rs`.
+</Accordion>
+</Accordions>

@@ -1,0 +1,12 @@
+{
+  "title": "Thus Spoke Zakura",
+  "pages": [
+    "index",
+    "how-an-instance-works",
+    "mining-sync-reorgs",
+    "connect-your-app",
+    "retries",
+    "cli-reference",
+    "troubleshooting"
+  ]
+}

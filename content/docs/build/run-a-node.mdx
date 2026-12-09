@@ -1,0 +1,312 @@
+---
+title: Run a node
+description: Stand up a Zakura node, check that it answers RPC, put lightwalletd in front of it, and confirm a wallet sees the same chain.
+---
+
+Every program so far trusted someone else's view of the chain. On the local chain that was Thus Spoke Zakura's node; in production it would be whoever runs your lightwalletd. A wallet believes the blocks its server sends it, and an exchange believes the answers its RPC gives it. When you hold other people's money, you want that server to be yours.
+
+So let's stand up a node. In this chapter we'll install [Zakura](/docs/learn/nodes-and-light-clients#full-nodes), give it a small configuration, check that it answers, then put lightwalletd in front of it and confirm that a wallet sees the same chain the node does.
+
+Zakura is a validator. It downloads every block, checks it against the consensus rules, relays it to its peers and answers JSON-RPC. It has no wallet, explorer or mining pool built in; those run beside it.
+
+<NodeTopology />
+
+The picture is where we're headed. Only the peer-to-peer port faces the internet. RPC stays on a private network, where lightwalletd and your own services reach it, and wallets talk to lightwalletd.
+
+## Installing Zakura
+
+Pick whichever way of installing suits your machine.
+
+<Tabs items={['Installer', 'Docker', 'From source']}>
+<Tab value="Installer">
+
+```bash
+curl -fsSL https://zakura.com/install.sh | bash
+```
+
+The interactive installer downloads the binary. It can set up standard Zakura or its zcashd-compatible variant, which "Going further" describes. Then start the node:
+
+```bash
+zakurad start
+```
+
+</Tab>
+<Tab value="Docker">
+
+```bash
+docker run -d \
+  --name zakura \
+  -p 8233:8233 \
+  -e ZAKURA_STATE__CACHE_DIR=/home/zebra/.cache/zakura \
+  -v zakurad-cache:/home/zebra/.cache/zakura \
+  zakuracore/zakura:<version>
+```
+
+This starts the node. `-p 8233:8233` lets other nodes connect to yours; Testnet uses `18233`. Pin an image version rather than `latest`, so that an upgrade is a decision you make.
+
+The volume has to be mounted where the node actually writes. The image runs as user `zebra` and keeps its state under `/home/zebra/.cache/zakura` by default, while the Zakura README's example mounts `/home/zakura/...`. Setting `ZAKURA_STATE__CACHE_DIR` to the mount path, as above, removes the doubt. After the first start, `docker exec zakura ls /home/zebra/.cache/zakura` should show files.
+
+Inside the container, settings come from `ZAKURA_` environment variables or from a config file passed through `CONFIG_FILE_PATH`.
+
+</Tab>
+<Tab value="From source">
+
+You need Rust and a C++ compiler: `g++` or `clang` on Linux, Xcode on macOS, MSVC on Windows.
+
+```bash
+cargo install --locked zakura
+```
+
+Standard x86-64 builds need the BMI2 and ADX CPU extensions, and the node exits at startup with a clear error if they're missing. For an older CPU, build with `--features portable`. To fully verify pre-NU7 blocks above the last built-in checkpoint, for example on a custom test network, add `--features sprout`. Mainnet and Testnet don't need it.
+
+Then start the node:
+
+```bash
+zakurad start
+```
+
+</Tab>
+</Tabs>
+
+## A small configuration
+
+Out of the box, Zakura joins Mainnet and keeps every block, but it doesn't answer RPC at all. Let's give it a configuration file. This command writes one with every default filled in:
+
+```bash
+zakurad generate -o ~/.config/zakura.toml
+```
+
+That path is where Zakura looks on Linux. On macOS it looks for `$HOME/Library/Preferences/zakura.toml`, and on Windows for `zakura.toml` in the local app-data folder. You can always pass `--config <path>` instead. Edit the file down to this:
+
+```toml title="zakura.toml"
+[network]
+network = "Mainnet"
+listen_addr = "[::]:8233"
+# external_addr = "203.0.113.42:8233"   # your public IP:port, if behind NAT
+
+[rpc]
+listen_addr = "127.0.0.1:8232"
+
+[state]
+storage_mode = "archive"
+```
+
+The `network` section says which chain to join and where other nodes can reach us. The `rpc` section turns RPC on, listening only on this machine. And `archive` keeps all history, which lightwalletd needs, as we'll see.
+
+<Callout type="warn" title="Pruning is one-way">
+  A pruned database can't be turned back into an archive without resyncing from genesis, and a pruned node can stop answering transparent address queries. Choose archive mode if anything you run, lightwalletd included, needs history.
+</Callout>
+
+Restart the node with the new file. From genesis, it syncs using checkpoints built into the release, which cover NU7 activation on Mainnet and Testnet. That takes a while. To start faster, you can bootstrap from a published [snapshot](https://zakura.com/snapshots/) of about 11 GB, taken at or after NU7 activation for your network.
+
+## Checking that it answers
+
+With RPC on, Zakura turns on cookie authentication by default. It writes a file called `.cookie` into its `rpc.cookie_dir`, holding `__cookie__:<password>`, and that string works directly as HTTP basic credentials. Let's ask the node about its chain:
+
+```bash
+curl -s -u "$(cat "$COOKIE_DIR/.cookie")" -H 'content-type: application/json' \
+  --data '{"jsonrpc":"2.0","id":1,"method":"getblockchaininfo","params":[]}' \
+  http://127.0.0.1:8232
+```
+
+A JSON response with a `result` means the node is up and answering. Try it without the `-u` part, and the server refuses the request. That's our first checkpoint.
+
+## Putting lightwalletd in front
+
+Wallets don't speak RPC. lightwalletd follows Zakura over JSON-RPC and serves compact blocks to wallets over gRPC. The easiest way to run the pair is Docker Compose, with both services on one private network. The Zakura repository ships a Compose file for this, but treat it as a starting point only: it publishes the unauthenticated RPC port on the host, and its `zcash.conf` names a host `zebra` while the service is called `zakura`. Here is one safe layout, adapted from it. The complete file is in the accordion below; first, let's see how its two services connect.
+
+Choose one deployment for this exercise. Compose runs its own Zakura, and both it and the standalone node from earlier use host port 8233, so stop the standalone node, or the container you started from the Docker tab, before you start Compose.
+
+Let's look at it from the outside in. The only port Compose publishes for Zakura is 8233, for peers. lightwalletd reaches Zakura's RPC as `zakura:8232` on the Compose network, through a two-line `zcash.conf` that names the `zakura` service, and RPC has no published host port. We turn cookie authentication off on that listener, so treat every service attached to this Compose network as a trusted RPC client, and attach nothing else to it. With cookie authentication off, Zakura serves only a restricted set of methods: chain queries, transaction submission and mining.
+
+Both services keep their data in named volumes, and Zakura writes where its volume is mounted. lightwalletd's gRPC port is published on loopback only, in plaintext. `--no-tls-very-insecure` is the upstream example's testing flag. In production, one safe design puts a reverse proxy that terminates TLS in front of `127.0.0.1:9067`; for lightwalletd's own TLS, follow its [production guidelines](https://github.com/zcash/lightwalletd#production-usage).
+
+<Accordions>
+<Accordion title="The complete compose.yml and zcash.conf">
+
+```yaml title="compose.yml"
+services:
+  zakura:
+    image: zakuracore/zakura:<version>
+    restart: unless-stopped
+    environment:
+      - ZAKURA_RPC__LISTEN_ADDR=0.0.0.0:8232      # reachable on the Compose network only
+      - ZAKURA_RPC__ENABLE_COOKIE_AUTH=false      # restricted method set
+      - ZAKURA_STATE__CACHE_DIR=/home/zebra/.cache/zakura
+    volumes:
+      - zakura-cache:/home/zebra/.cache/zakura
+    ports:
+      - "8233:8233"                               # P2P only; no RPC mapping
+
+  lightwalletd:
+    image: electriccoinco/lightwalletd:<version>
+    restart: unless-stopped
+    depends_on: [zakura]
+    configs:
+      - source: lwd_config
+        target: /etc/lightwalletd/zcash.conf
+    volumes:
+      - lwd-cache:/var/lib/lightwalletd/db
+    command: >
+      --no-tls-very-insecure
+      --grpc-bind-addr=0.0.0.0:9067
+      --zcash-conf-path=/etc/lightwalletd/zcash.conf
+      --data-dir=/var/lib/lightwalletd/db
+      --log-file=/dev/stdout
+    ports:
+      - "127.0.0.1:9067:9067"                     # loopback; TLS is terminated in front
+
+configs:
+  lwd_config:
+    file: ./zcash.conf
+
+volumes:
+  zakura-cache:
+  lwd-cache:
+```
+
+```ini title="zcash.conf"
+rpcbind=zakura
+rpcpassword=none
+```
+
+</Accordion>
+</Accordions>
+
+Start it with `docker compose up -d`. lightwalletd builds its index by reading blocks over RPC, and Zakura documents archive mode as required for historical RPC queries. That's why the node keeps all history.
+
+## Does a wallet see the same chain?
+
+The last checkpoint is the one that matters to wallets: does lightwalletd serve the same chain the node validated? This small function asks lightwalletd for its tip, the way zcash.js would.
+
+```ts title="check-lightwalletd.ts"
+import { createLightClient } from '@zcashlabs/zcash.js';
+
+/** The block lightwalletd serves as its tip. Compare its hash with the node's at the same height. */
+export async function lightwalletdTip(lightwalletdUrl: string) {
+  const light = await createLightClient(lightwalletdUrl, { network: 'mainnet' });
+  const tip = await light.getTip();
+  return { height: tip.height, hash: tip.hash };
+}
+```
+
+Then ask Zakura for its block hash at that same height. Its RPC isn't published on the host, so we run `curl` inside its container, which the image includes. No credentials are needed, because cookie authentication is off on this listener.
+
+```bash
+docker compose exec zakura curl -s -H 'content-type: application/json' \
+  --data '{"jsonrpc":"2.0","id":1,"method":"getblockhash","params":[<height>]}' \
+  http://127.0.0.1:8232
+```
+
+The two hashes must match. Why compare at a fixed height rather than compare the two tips? Because a new block could arrive between our two questions, and the tips would differ for no interesting reason.
+
+<Accordions>
+<Accordion title="Going further: ports">
+
+- P2P: 8233 on Mainnet, 18233 on Testnet, 18344 on Regtest, set by `network.listen_addr`. Expose it to the internet.
+- JSON-RPC: 8232 on Mainnet and 18232 on Testnet are the recommended ports, set by `rpc.listen_addr`. There's no listener until you configure one. Keep it on a private network.
+- Admin RPC, for example 8231, set by `rpc.admin_listen_addr`. Loopback only, and Zakura enforces that.
+- Indexer gRPC, for example 8230, set by `rpc.indexer_listen_addr`. Loopback, or mutual TLS.
+- Health, for example 8080, set by `health.listen_addr`, and metrics, for example 9999, set by `metrics.endpoint_addr`. Both are off by default.
+
+An experimental P2P v2 transport uses `8234/udp`. It's off by default on Mainnet and not yet production-hardened.
+
+</Accordion>
+<Accordion title="Going further: settings from the environment">
+
+Every setting can also come from an environment variable named `ZAKURA_<SECTION>__<KEY>`, which overrides the file:
+
+```bash
+export ZAKURA_NETWORK__NETWORK=Testnet
+export ZAKURA_RPC__LISTEN_ADDR=127.0.0.1:18232
+zakurad start
+```
+
+The old `ZEBRA_` prefix still works but is deprecated. Fields whose names end in `password`, `secret`, `token`, `cookie` or `private_key` can't be set from the environment.
+
+</Accordion>
+<Accordion title="Going further: hardening RPC">
+
+When cookie authentication is on, clients get the full method set. With `enable_cookie_auth = false` on Mainnet or Testnet, the listener serves only the compatibility methods, and administrative methods such as `invalidateblock` aren't available on it. That restriction is defence in depth, not internet hardening, so keep the listener behind a firewall or on a private network.
+
+For the full method set, add a loopback admin listener. It's always cookie-authenticated, and you reach it over SSH from elsewhere:
+
+```toml title="zakura.toml"
+[rpc]
+listen_addr = "10.0.0.2:8232"        # private network only
+enable_cookie_auth = false           # restricted method set for lightwalletd and services
+admin_listen_addr = "127.0.0.1:8231" # full method set, cookie-authenticated, loopback only
+```
+
+With this split, send the cookie check from "Checking that it answers" to the admin listener at `http://127.0.0.1:8231`; the primary listener needs no credentials. To add TLS to the primary listener, set `cert_file` and `key_file` under `[rpc.tls]`. Never send cookie credentials over an untrusted plaintext network.
+
+</Accordion>
+<Accordion title="Going further: pruning">
+
+By default Zakura keeps all history. Pruned mode deletes old raw transaction data and keeps only what consensus needs to validate new blocks: the UTXO set, nullifiers, anchors, note commitment trees, the history tree and the value pools.
+
+```toml title="zakura.toml"
+[state.storage_mode.pruned]
+tx_retention = 10000   # recent blocks whose raw transactions are kept; 10,000 is the minimum
+```
+
+Or simply `storage_mode = "pruned"`, which uses the minimum.
+
+With checkpoint sync, a pruned node also stops maintaining transparent address balances and indexes. Then `getaddressbalance`, `getaddressutxos`, `getaddresstxids` and transparent spender lookups fail with an error rather than answer from partial data, and clients must handle that error. The exception is a pruned node synced into a fresh cache directory with `consensus.checkpoint_sync = false`. Keep archive mode if you serve historical RPC queries, an explorer, lightwalletd or transparent address lookups.
+
+A pruned database can't be reopened as an archive. To go back, you'd resync from genesis.
+
+</Accordion>
+<Accordion title="Going further: health, metrics and monitoring">
+
+```toml title="zakura.toml"
+[health]
+listen_addr = "0.0.0.0:8080"   # GET /healthy and GET /ready
+min_connected_peers = 1
+ready_max_blocks_behind = 2
+
+[metrics]
+endpoint_addr = "0.0.0.0:9999" # Prometheus
+
+[tracing]
+log_file = "/var/log/zakura.log"
+```
+
+`/healthy` returns 200 while the process is up and has at least `min_connected_peers` live peers. `/ready` returns 200 when the node is close to the tip: its latest block is recent, as set by `ready_max_tip_age`, and it is within `ready_max_blocks_behind` blocks. Use the first for liveness probes and the second to keep a lagging node out of a load balancer. On Testnet and Regtest, `/ready` returns 200 regardless unless you set `enforce_on_test_networks = true`, so a green probe on a test network says nothing about the readiness checks you'll rely on in production. Default builds include the Prometheus exporter.
+
+A few RPC methods answer the questions an operator asks most. `getblockchaininfo` gives the height, best block hash and, in `consensus.chaintip`, the branch ID of the current upgrade. `getrawtransaction` with `[txid, 1]` gives a transaction's confirmations. `getmempoolinfo` and `getrawmempool` show the mempool, `getpeerinfo` the peers, and `getchaintips` any competing tips. `getaddressutxos` and `getaddresstxids` look up transparent addresses, and need an archive node. Also alert when a wallet falls behind the node, by comparing the node's `blocks` with the wallet's `scan.fullyScannedHeight` from `wallet.getSyncStatus()`. The full method list is in the [Zakura RPC reference](/docs/reference/zakura-rpc).
+
+</Accordion>
+<Accordion title="Going further: zcashd-compat mode">
+
+If existing systems call `zcashd` wallet RPCs, compatibility mode puts a patched `zcashd` beside Zakura as a P2P sidecar. Zakura faces the network; the sidecar makes one outbound P2P connection to it and accepts no inbound P2P, using `listen=0`. It still serves its wallet RPC to your systems.
+
+`zakurad start --zcashd-compat`, or `zcashd_compat.enabled = true`, turns the mode on. Zakura supervises the sidecar only with `manage_zcashd = true` and a sidecar source, either `zcashd_source = "embedded"` or `zcashd_path`. Otherwise you start and manage `zcashd` yourself with `connect=<zakura-host>:8233` and `listen=0`. The sidecar wallet can't use Ironwood and rejects Orchard from NU6.3 on, so it's a migration bridge; see [Moving off zcashd](/docs/build/exchange-integration#moving-off-zcashd).
+
+</Accordion>
+<Accordion title="Going further: keeping up with network upgrades">
+
+Each [network upgrade](/docs/learn/network-upgrades) activates at a fixed height, and a node release that doesn't know about it can't follow the chain past that height. So install the release that supports an upgrade before its activation height; watch Zakura's releases and the [ZIPs](/docs/reference). NU8, in [ZIP 280](https://zips.z.cash/zip-0280), is still a Draft and has no activation height.
+
+Everything that builds transactions needs updating too, because SDKs carry activation heights and branch IDs of their own. A release can also change the on-disk database format, and by default Zakura deletes old database directories it finds, under the setting `state.delete_old_database`. Keep a snapshot at hand if a resync would hurt. Rehearse each upgrade on Regtest before Mainnet activation; [Go to production](/docs/build/production#test-across-an-upgrade-boundary) shows how.
+
+</Accordion>
+</Accordions>
+
+## Summary
+
+We installed Zakura, gave it a small configuration with RPC on loopback, and checked it answers with its cookie. Then we switched to a Compose deployment that runs Zakura and lightwalletd together on a private network and publishes no RPC port on the host, and confirmed that a wallet and the node agree on the block at one height. That's the chain view a custodian should trust: its own.
+
+Next, the last stop before Mainnet: [Go to production](/docs/build/production).
+
+<Accordions>
+<Accordion title="Sources">
+- Install methods, configuration paths, environment variables and ports: Zakura `README.md`, `book/`, `crates/zakura-rpc/src/config/rpc.rs`.
+- Docker user and cache path: Zakura `docker/Dockerfile`, `docker/entrypoint.sh`.
+- Compose layout and `zcash.conf`: adapted from Zakura `docker/docker-compose.lwd.yml` and `docker/zcash.conf`.
+- Cookie file format: Zakura `crates/zakura-rpc/src/server/cookie.rs`.
+- Pruning and index errors: Zakura `crates/zakura-state/src/error.rs`, `src/constants.rs`, `src/service/finalized_state.rs`.
+- Health and readiness: Zakura `crates/zakurad/src/components/health.rs`.
+- zcashd-compat mode: Zakura `docs/zcashd-compat.md`.
+</Accordion>
+</Accordions>

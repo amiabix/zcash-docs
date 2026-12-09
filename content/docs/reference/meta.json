@@ -1,0 +1,6 @@
+{
+  "title": "Reference",
+  "description": "Constants, RPC, ZIPs and glossary",
+  "root": true,
+  "pages": ["index", "networks-and-constants", "zakura-rpc", "zips", "migrating-from-zcashd", "glossary"]
+}

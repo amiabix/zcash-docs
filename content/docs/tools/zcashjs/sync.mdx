@@ -1,0 +1,290 @@
+---
+title: Syncing and balances
+description: Teach the running program to scan the chain for Alice's notes, show progress while it does, and print the balance she can actually spend.
+---
+
+Suppose a payment to Alice has already landed in a block. Run our program now and it still shows her old balance, or none at all: her wallet has no idea. Nobody tells a Zcash wallet it's been paid; the whole point of a shielded payment is that nobody else knows. The wallet has to find out for itself.
+
+It does that by scanning. A light wallet downloads compact blocks and tries to decrypt every shielded output in them with its own viewing keys. Most outputs belong to someone else and won't decrypt. The ones that do are Alice's notes. zcash.js calls this process sync, and [Nodes and light clients](/docs/learn/nodes-and-light-clients) describes it in more depth. In this chapter we'll add progress reporting to our sync, then read Alice's balance.
+
+## Showing progress
+
+Our `sync` helper from the last chapter waits silently until the wallet reaches the tip. How long that takes depends on how many blocks lie between the account's birthday and the tip, and for a restored account that can be a great many. A silent app looks broken, so let's report progress until the wallet says it reached its target. Replace the helper with Listing 1.
+
+```ts title="Listing 1"
+  const sync = async () => {
+    for await (const status of wallet.watchSync()) {
+      const work = status.workEstimate;
+      if (work !== null && work.total !== null && work.total > 0n) {
+        console.log(`${work.completed * 100n / work.total}% scanned`);
+      }
+      if (status.targetReached) return;
+    }
+    throw new Error('Sync stopped before the tip');
+  };
+```
+
+`wallet.sync()` ran one pass and told us how it ended. `watchSync()` keeps syncing in the background and hands us a status after each pass. We print a percentage when there's something to measure, and return once the wallet has reached its target. Returning from the loop closes the watch, and when its last reader is gone, the background syncing stops too.
+
+The percentage comes from `workEstimate`, which counts note commitments, the thing that actually costs time to scan. It's `null` when the wallet can't measure yet. Don't be tempted by `scan.fullyScannedHeight` for a progress bar. It only moves once every block from the birthday up has been scanned, so it can sit at `null` through most of a long restore.
+
+There's one rule we keep from the old helper: never treat a finished call as a finished sync. A sync can end early if it's cancelled or the server fails, so we only carry on when `targetReached` is true.
+
+## Reading the balance
+
+Now let's see what the wallet has found. Add Listing 2 after the address is printed.
+
+```ts title="Listing 2"
+    await sync();
+    const { amounts } = await wallet.getBalance({ accountId: alice.id });
+    if (amounts === null) {
+      console.log('Balance unavailable');
+      return;
+    }
+    console.log('total', formatZec(amounts.total));
+    console.log('spendable', formatZec(amounts.ironwood.spendable));
+    if (amounts.unsupportedLegacy !== null) {
+      console.log('Part of the total is legacy Orchard funds this wallet cannot send');
+    }
+```
+
+Also add `formatZec` to the import from `@zcashlabs/zcash.js`.
+
+We sync once more because the account may be new. The first sync happened before Alice's account existed, and her account only gets scanned from now on. Then we ask for her balance.
+
+The first time we ran this, right after the last chapter's runs, it printed:
+
+```text
+Balance unavailable
+```
+
+That's `amounts` being `null`. The account's birthday was the tip, and no block after it had been scanned yet, so the wallet couldn't account for anything. Show "unavailable" in this case, never zero. Zero is a claim about Alice's money; `null` means the wallet doesn't know yet. About three minutes later, once new blocks had arrived, the same program printed:
+
+```text
+total 0
+spendable 0
+```
+
+Now it's a real claim: the wallet has scanned past Alice's birthday and found nothing, which is right for a phrase nobody has paid yet.
+
+## Total and spendable
+
+Why print two numbers? Because they're often different, and the difference matters to anyone about to send money.
+
+<ZjsBalanceBuckets />
+
+`amounts.total` is everything the account holds, across every pool. But the wallet won't spend all of it. Under the default policy from the last chapter, it only spends Ironwood funds, and only once they've had three confirmations. So the number to offer Alice as "available to send" is `amounts.ironwood.spendable`.
+
+We saw the difference for real. To test the program, we also ran it with the well-known public BIP39 test phrase, which other people on testnet also use. It printed:
+
+```text
+total 1.2386575
+spendable 0
+```
+
+Looking inside `amounts` explained it. 1.2274075 ZEC was Ironwood sitting in `pendingSpendability`, not yet spendable, and 0.01125 ZEC was transparent, which the default policy never spends. Alice would have seen 1.2386575 ZEC in her wallet and been able to send none of it yet.
+
+Each pool reports its money in the same five buckets:
+
+- `spendable` is what a send can use now, if the policy spends this pool.
+- `locked` is held by a payment in progress.
+- `changePendingConfirmation` is change from your own payments that hasn't confirmed yet.
+- `pendingSpendability` is everything else that isn't spendable yet. A view-only account reports all its funds here.
+- `uneconomic` is reported apart from the account's `total`.
+
+Even `spendable` isn't the most Bob can receive. The fee comes out of the same funds, so Alice can send at most her spendable amount minus the fee, and the fee is only known once the wallet has planned the payment. Once Alice's 3 ZEC note has enough confirmations to spend, `ironwood.spendable` is 3 ZEC, and Listing 2 prints:
+
+```text
+total 3
+spendable 3
+```
+
+<Callout type="warn" title="Legacy Orchard funds are never sendable">
+  A restored phrase from before Ironwood usually holds Orchard funds. They count in `total`, and they appear in `amounts.unsupportedLegacy`, but zcash.js can't spend or migrate them. In rc.1 that bucket can even report `spendable` above zero. Leave the whole `unsupportedLegacy` object out of anything you show as sendable, and tell the user to move those funds with the wallet they came from.
+</Callout>
+
+<Accordions>
+<Accordion title="The whole program so far">
+
+```ts title="alice.ts"
+import { createWalletClient, formatZec } from '@zcashlabs/zcash.js';
+import type { MemorySigner, SignerBinding } from '@zcashlabs/zcash.js';
+
+async function main() {
+  const phrase = process.env.ALICE_PHRASE;
+  if (!phrase) throw new Error('Set ALICE_PHRASE to a test phrase');
+  const mnemonic = new TextEncoder().encode(phrase);
+
+  const wallet = await createWalletClient('https://testnet.zec.rocks:443', {
+    network: 'testnet',
+    storage: { kind: 'node-filesystem', path: './alice-wallet' },
+  });
+  let signer: MemorySigner | undefined;
+  let binding: SignerBinding | undefined;
+  const sync = async () => {
+    for await (const status of wallet.watchSync()) {
+      const work = status.workEstimate;
+      if (work !== null && work.total !== null && work.total > 0n) {
+        console.log(`${work.completed * 100n / work.total}% scanned`);
+      }
+      if (status.targetReached) return;
+    }
+    throw new Error('Sync stopped before the tip');
+  };
+
+  try {
+    await sync();
+    let alice = (await wallet.accounts.list()).find(account => account.name === 'Alice');
+    if (alice === undefined) {
+      const created = await wallet.accounts.create({ mnemonic, name: 'Alice' });
+      alice = created.account;
+      signer = created.signer;
+    } else {
+      signer = await wallet.accounts.restoreSigner({ accountId: alice.id, mnemonic });
+    }
+    binding = await wallet.accounts.attachSigner({ accountId: alice.id, signer });
+    if (binding.state !== 'ready') throw new Error('Alice cannot sign yet');
+
+    const request = { format: 'unified', transparent: 'omit', sapling: 'omit', ironwood: 'require' } as const;
+    const address = await wallet.addresses.current({ accountId: alice.id, request })
+      ?? (await wallet.addresses.next({ accountId: alice.id, request })).address;
+    console.log('Alice receives at', address);
+
+    await sync();
+    const { amounts } = await wallet.getBalance({ accountId: alice.id });
+    if (amounts === null) {
+      console.log('Balance unavailable');
+      return;
+    }
+    console.log('total', formatZec(amounts.total));
+    console.log('spendable', formatZec(amounts.ironwood.spendable));
+    if (amounts.unsupportedLegacy !== null) {
+      console.log('Part of the total is legacy Orchard funds this wallet cannot send');
+    }
+  } finally {
+    mnemonic.fill(0);
+    try { await binding?.dispose(); }
+    finally {
+      try { await wallet.close(); }
+      finally { await signer?.dispose(); }
+    }
+  }
+}
+
+main().catch(console.error);
+```
+
+</Accordion>
+<Accordion title="Going further: keeping up, and syncing to a point">
+
+Our helper stops once the wallet catches up, which suits a program that runs once. A live wallet that should notice Bob's next payment keeps reading `watchSync()` until the app stops, passing a `signal` so it can end the loop. Keep reading it: like every watch in zcash.js, a full buffer fails rather than dropping updates. Several readers share one background sync, and when the last one stops, the watcher stops. That doesn't cancel a separate `sync()` call. `getSyncStatus()` reads the local status without any network work.
+
+Without arguments, `sync()` captures the server's tip as a fixed target and scans to it. Pass `{ target: { height, hash } }` to scan to an exact point instead. If the server's chain changes under a running sync, the wallet checks again and replans, up to three times; if it keeps moving, the sync fails with a retryable `SYNC_REQUIRED`. Invalid blocks are errors and aren't retried blindly.
+
+Only one finite sync runs at a time, and a second `sync()` without a target joins the running one. In rc.1, a `sync({ target })` during another pass can fail with `STORAGE_BUSY`, and you retry it. In rc.2 it waits for the running pass to settle and then runs its own.
+
+</Accordion>
+<Accordion title="Going further: busy testnet blocks in rc.1" id="busy-testnet-blocks">
+
+In rc.1, sixteen testnet blocks near heights 4,683,842 and 4,688,444, with about 300 Orchard actions each, overflow the native scan budget, and every later `sync()` fails with `RESOURCE_LIMIT`. A testnet wallet whose birthday is before those heights hits this. rc.2 retries an oversized batch with fewer blocks. On rc.1, pick a birthday after those heights for testnet experiments, or build from the repository's main branch. Our program never meets them, because a new account's birthday is the current tip.
+
+</Accordion>
+<Accordion title="Going further: reorganizations and rollbacks" id="reorganizations-and-rollbacks">
+
+The tip of the chain can change. A wallet that scanned blocks that are no longer on the best chain must throw them away and scan again.
+
+<ZjsSyncRewind />
+
+A reorganization is handled for you. When the next block from the server doesn't link to a block the wallet holds, sync rewinds on its own and rescans.
+
+A rollback is not. If the server's tip is merely lower than the wallet's, zcash.js doesn't treat that as a rollback, because a lagging server, common behind load balancers, looks exactly the same, and rewinding would throw away good blocks. Until a new block arrives, the wallet can count one confirmation too many. When you know a rollback happened, for example because your test harness rolled the chain back, rewind yourself:
+
+```ts title="after-rollback.ts"
+import type { LightClient, WalletClient } from '@zcashlabs/zcash.js';
+
+export async function afterRollback(wallet: WalletClient, light: LightClient) {
+  const tip = await light.getTip();
+  await wallet.rewind({ height: tip.height }); // discards the wallet's blocks above it
+  return wallet.sync();
+}
+```
+
+`rewind` fails with a retryable `STORAGE_BUSY` while a sync runs, and with `RECOVERY_REQUIRED` if the wallet holds no block at that height.
+
+</Accordion>
+<Accordion title="Going further: enhancement">
+
+Compact blocks leave data out, so after scanning the wallet still has requests to make: whole transactions to fetch, and transparent addresses to check for unspent funds. zcash.js calls this enhancement and reports it in `status.enhancement` as `actionable` and `delayed` counts. A finite sync can reach its target with enhancement still pending, and `watchSync()` picks it up on later passes. To fetch Ironwood notes without telling lightwalletd which ones, see private retrieval in [Shipping a wallet](/docs/tools/zcashjs/shipping#private-retrieval-pir).
+
+</Accordion>
+<Accordion title="Going further: the spendable amount under any policy" id="the-number-to-show-as-available">
+
+What a send can use is the `spendable` amount of each pool in your policy's `spendPools`. Transparent funds count only with `transparent: 'allow-owned'`, and transparent coinbase never counts, because it must be shielded first. This helper adds it up, and never reads `unsupportedLegacy`:
+
+```ts title="spendable.ts"
+import type { TransactionPolicy, WalletBalance } from '@zcashlabs/zcash.js';
+
+/** What a send can use now under `policy`, in zatoshis. */
+export function spendableUnder(
+  amounts: NonNullable<WalletBalance['amounts']>,
+  policy: Pick<TransactionPolicy, 'spendPools' | 'transparent'>,
+) {
+  let spendable = 0n;
+  for (const pool of policy.spendPools) {
+    if (pool !== 'transparent') spendable += amounts[pool].spendable;
+    else if (policy.transparent === 'allow-owned') spendable += amounts.transparent.regular.spendable;
+  }
+  return spendable;
+}
+```
+
+The account level has `total`, `uneconomic`, and `observedTotal`, which is the two added together. Below that, `transparent` is split into `regular` and `coinbase`, and `sapling` and `ironwood` each have one set of buckets. `unsupportedLegacy` is `null`, or `{ kind: 'legacyOrchard', balance }`. rc.2 reports legacy value as `pendingSpendability`, with `spendable` and `locked` at zero, but the rule stays the same: never count it. While Alice's payment to Bob is unconfirmed, value moves out of `spendable` into buckets such as `locked` and `changePendingConfirmation`, so for a while her spendable figure is lower than what she owns.
+
+</Accordion>
+<Accordion title="Going further: history and inventory" id="read-history">
+
+`getHistory` returns the account's transactions a page at a time:
+
+```ts title="history.ts"
+import type { AccountRecord, HistoryEntry, WalletClient } from '@zcashlabs/zcash.js';
+
+export async function history(wallet: WalletClient, account: AccountRecord) {
+  const entries: HistoryEntry[] = [];
+  let cursor: string | undefined;
+  do {
+    const page = await wallet.getHistory({
+      accountId: account.id, limit: 200, ...(cursor ? { cursor } : {}),
+    });
+    entries.push(...page.items);
+    cursor = page.nextCursor ?? undefined;
+  } while (cursor);
+  return entries;
+}
+```
+
+Pages hold 50 entries by default and 200 at most. Cursors are opaque, and if the database changes under one you get `CURSOR_STALE` and start again from the first page. Each entry has the `txid`, a signed `balanceDelta`, `totalReceived`, `totalSpent`, the `fee` or `null`, the mined height and block time, the pools involved, and flags such as `isShielding`. A transaction that touched legacy Orchard has `unsupportedLegacy: 'legacyOrchard'`.
+
+For a closer look, `wallet.getTransaction({ txid })` reads one wallet transaction, `wallet.listNotes({ accountId, pool })` lists shielded notes and `wallet.listUtxos({ accountId })` lists transparent outputs. The `spendState: 'unspent'` filter there is an inventory filter, not a full spendability check; only planning a payment applies the real policy.
+
+Balances and history describe the local database as of its last scan, so sync first when the numbers need to be current.
+
+</Accordion>
+</Accordions>
+
+## Summary
+
+A wallet finds its money by scanning, and it only knows what it has scanned. That's why we sync before reading anything and check that the sync really reached the tip. We also learned to read a balance carefully: `null` means unknown, `total` is what Alice owns, and `ironwood.spendable` is what she can send right now under the default policy.
+
+Next: [Paying Bob](/docs/tools/zcashjs/send-and-shield), where Alice finally spends some of it.
+
+<Accordions>
+<Accordion title="Sources">
+- "Balance unavailable" and "total 0": run in the `node:24` Docker image on Linux with `node-filesystem` storage and a fresh phrase, against `testnet.zec.rocks` with `1.0.0-rc.1`, December 2026, 200 seconds apart.
+- The public-phrase balance: run on Node 24.22.1 on macOS with `memory` storage, December 2026. The figures come from that run's `amounts` buckets.
+- The 3 ZEC output is derived from the default policy's three confirmations and the bucket rules, not run.
+- Sync, `watchSync`, targets and rewinds: zcash.js `docs/api/sync.md`.
+- Balances, buckets and history: `docs/api/queries.md`.
+- Legacy Orchard `spendable` above zero in rc.1: checked against the rc.1 engine with the repository's balance fixtures (first Codex review).
+- Busy testnet blocks: repository `CHANGELOG.md`.
+</Accordion>
+</Accordions>

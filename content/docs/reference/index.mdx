@@ -1,0 +1,56 @@
+---
+title: Reference
+description: Constants, node RPC methods, ZIPs and terms, each with its source.
+---
+
+The [Learn](/docs/learn) pages explain how Zcash works. This section is for the moment after that, when you know what you need and just want to look it up. What's the prefix of a Testnet unified address? What's the NU7 branch ID? Which parameters does `z_gettreestate` take? Is ZIP 317 Revision 2 in force yet?
+
+Every value here comes from something you can check yourself: the protocol specification and ZIPs in the [zcash/zips](https://github.com/zcash/zips) repository, or the source of the [Zakura](https://github.com/zakura-core/zakura) node. When a number is one node's or one SDK's choice rather than a consensus rule, the page says so. When a ZIP is still a draft, the page says that too.
+
+<Cards>
+  <Card title="Networks and constants" href="/docs/reference/networks-and-constants">
+    Address prefixes, ports, branch IDs, activation heights, block timing, fees, expiry and the NU7 shielded limits.
+  </Card>
+  <Card title="Zakura JSON-RPC" href="/docs/reference/zakura-rpc">
+    How to make your first call to a node, then every method Zakura registers.
+  </Card>
+  <Card title="ZIP index" href="/docs/reference/zips">
+    The ZIPs that matter when you build today, grouped by topic, with their current status.
+  </Card>
+  <Card title="Migrating from zcashd" href="/docs/reference/migrating-from-zcashd">
+    What replaced `z_sendmany`, `zcash.conf`, `wallet.dat` and the rest, and what is simply gone.
+  </Card>
+  <Card title="Glossary" href="/docs/reference/glossary">
+    Short definitions of the terms used across these docs, each linked to the page that explains it.
+  </Card>
+</Cards>
+
+## How to read the status labels
+
+Every ZIP carries a status, and you'll see those statuses all over this section. They come from the [ZIP index](https://github.com/zcash/zips/blob/main/README.rst), and [ZIP 0](https://zips.z.cash/zip-0000) defines them. Here's what each one means for your code:
+
+| Status | ZIP 0 definition | What it means for your code |
+| --- | --- | --- |
+| Final | A Consensus or Standards ZIP that is implemented and activated on the network | Deployed. Check its category too, as explained below. |
+| Active | Typically a Process or Informational ZIP that reached rough consensus | In force. ZIP 317's fee rule and ZIP 321's payment URIs are Active. |
+| Proposed | The stage after Draft, after feedback and rough consensus | Not deployed. Don't depend on it yet. |
+| Draft | Every ZIP starts here | Work in progress. Text and numbers can still change. |
+| Withdrawn or Obsolete | Removed by its owners, or superseded | Code that cites it is out of date. |
+
+Final doesn't always mean that nodes check it. A Final Consensus ZIP is enforced by every validator. A Final Standards ZIP, like ZIP 32, is a convention that wallets follow, and no node will ever reject a block over it. So look at a ZIP's category as well as its status.
+
+One ZIP can also have several revisions, each with its own status. [ZIP 317](https://zips.z.cash/zip-0317) is a good example: Revisions 0 and 1 are Active, while Revision 2 is only Proposed.
+
+## Summary
+
+Each page here gives values with their sources, and says when a value is a policy or a draft rather than a settled rule. That matters when two numbers disagree. If an SDK default differs from a ZIP recommendation, as zcash.js's 80-block expiry differs from ZIP 218's 120, the SDK tells you what your program will do, and the ZIP helps you decide whether to override it. And when you read a ZIP's status, read its category too.
+
+Next, the numbers: [Networks and constants](/docs/reference/networks-and-constants).
+
+<Accordions>
+<Accordion title="Sources">
+- Status definitions: [ZIP 0](https://zips.z.cash/zip-0000).
+- Statuses and revisions: the [ZIP index](https://github.com/zcash/zips/blob/main/README.rst) and each ZIP's header, at zcash/zips commit `31fabec` (8 December 2026).
+- ZIP 32's Standards / Wallet category: [ZIP 32](https://zips.z.cash/zip-0032).
+</Accordion>
+</Accordions>
